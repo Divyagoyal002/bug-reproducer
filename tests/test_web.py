@@ -1,8 +1,12 @@
 """The web service with a mocked workspace and agent. No Docker or model needed."""
 
+import re
+import tomllib
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 from src import main, service, web
@@ -10,6 +14,7 @@ from src.sandbox.workspace import Workspace, WorkspaceError
 from src.schemas import AgentStatus
 
 client = TestClient(web.app)
+ROOT = Path(__file__).resolve().parents[1]
 
 REQUEST = {"repo_url": "https://github.com/owner/repo", "issue": "average([]) crashes"}
 
@@ -176,3 +181,53 @@ def test_health_and_the_page_need_no_token(monkeypatch):
 
     assert client.get("/health").status_code == 200
     assert 'id="token" type="password"' in client.get("/").text
+
+
+def test_page_has_the_header_drawer_and_playground_actions():
+    page = client.get("/").text
+
+    for text in (
+        "Autonomous Bug Reproducer",
+        "Playground + Webhook API",
+        'id="about-open"',
+        'id="drawer"',
+        "Why This Exists (Zero-Touch Triage)",
+        "System Architecture &amp; Guardrails",
+        "Copy-Paste Integration Snippets",
+        "Sample: Real Bug (markupsafe 2.1.1)",
+        "Sample: Negative Check (markupsafe 2.0.1)",
+        "Copy Test",
+        "Download report.md",
+        "sessionStorage",
+    ):
+        assert text in page
+    assert not re.search(r"__(CURL|WORKFLOW|SAMPLES)__", page)
+
+
+@pytest.mark.parametrize("name", ["real", "negative"])
+def test_samples_are_accepted_by_the_api(agent_runs, name):
+    response = client.post("/api/reproduce", json=web.SAMPLES[name])
+
+    assert response.status_code == 200
+    assert agent_runs[0]["commit"] == web.SAMPLES[name]["commit"]
+
+
+def test_workflow_never_puts_issue_text_into_the_shell_script():
+    workflow = yaml.safe_load(web.WORKFLOW_SNIPPET)
+    step = workflow["jobs"]["reproduce"]["steps"][0]
+
+    assert "${{" not in step["run"]
+    assert step["env"]["ISSUE_TITLE"] == "${{ github.event.issue.title }}"
+    assert step["env"]["ISSUE_BODY"] == "${{ github.event.issue.body }}"
+    assert "X-Access-Token: $APP_ACCESS_TOKEN" in step["run"]
+
+
+def test_requirements_txt_lists_every_runtime_dependency():
+    project = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]
+    listed = (ROOT / "requirements.txt").read_text().splitlines()
+
+    def names(lines):
+        found = (re.match(r"[A-Za-z0-9._-]+", line) for line in lines)
+        return {match[0].lower().replace("_", "-") for match in found if match}
+
+    assert names(project["dependencies"]) - names(listed) == set()

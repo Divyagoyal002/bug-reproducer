@@ -1,4 +1,4 @@
-"""What both web front ends share: input rules, one run at a time, no saved git credentials."""
+"""Guards around a web request: input rules, one run at a time, no saved git credentials."""
 
 import os
 import threading

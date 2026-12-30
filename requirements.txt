@@ -1,9 +1,8 @@
-# Runtime dependencies, installed by Hugging Face Spaces. Keep in step with pyproject.toml.
+# Runtime dependencies. Keep in step with pyproject.toml.
 anthropic>=2.0
 docker>=7.0
 e2b-code-interpreter>=2.0
 fastapi>=0.115
-gradio>=6.0
 langgraph>=1.0
 openai>=1.50
 pydantic>=2.0

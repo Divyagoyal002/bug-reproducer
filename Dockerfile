@@ -1,11 +1,11 @@
-# Web service image, e.g. for Hugging Face Spaces. Tests run in E2B, not in this container.
+# Web service image, e.g. for Render. Tests run in E2B, not in this container.
 FROM python:3.11-slim
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ripgrep \
     && rm -rf /var/lib/apt/lists/*
 
-# Hugging Face Spaces runs containers as user 1000.
+# Run as a non-root user.
 RUN useradd --create-home --uid 1000 user
 WORKDIR /app
 
