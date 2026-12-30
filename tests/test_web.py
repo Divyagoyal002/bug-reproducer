@@ -152,7 +152,7 @@ def test_a_second_run_is_refused_while_one_is_in_progress(agent_runs):
     ids=["missing", "empty", "wrong", "non-ascii"],
 )
 def test_token_is_required_when_configured(monkeypatch, agent_runs, headers):
-    monkeypatch.setenv("APP_ACCESS_TOKEN", "s3cret")
+    monkeypatch.setenv("ACCESS_TOKEN", "s3cret")
 
     response = client.post("/api/reproduce", json=REQUEST, headers=headers)
 
@@ -162,7 +162,7 @@ def test_token_is_required_when_configured(monkeypatch, agent_runs, headers):
 
 
 def test_valid_token_is_accepted(monkeypatch, agent_runs):
-    monkeypatch.setenv("APP_ACCESS_TOKEN", "s3cret")
+    monkeypatch.setenv("ACCESS_TOKEN", "s3cret")
 
     response = client.post("/api/reproduce", json=REQUEST, headers={"X-Access-Token": "s3cret"})
 
@@ -171,13 +171,13 @@ def test_valid_token_is_accepted(monkeypatch, agent_runs):
 
 
 def test_token_is_checked_before_the_body(monkeypatch):
-    monkeypatch.setenv("APP_ACCESS_TOKEN", "s3cret")
+    monkeypatch.setenv("ACCESS_TOKEN", "s3cret")
 
     assert client.post("/api/reproduce", json={}).status_code == 401
 
 
 def test_health_and_the_page_need_no_token(monkeypatch):
-    monkeypatch.setenv("APP_ACCESS_TOKEN", "s3cret")
+    monkeypatch.setenv("ACCESS_TOKEN", "s3cret")
 
     assert client.get("/health").status_code == 200
     assert 'id="token" type="password"' in client.get("/").text
@@ -219,7 +219,7 @@ def test_workflow_never_puts_issue_text_into_the_shell_script():
     assert "${{" not in step["run"]
     assert step["env"]["ISSUE_TITLE"] == "${{ github.event.issue.title }}"
     assert step["env"]["ISSUE_BODY"] == "${{ github.event.issue.body }}"
-    assert "X-Access-Token: $APP_ACCESS_TOKEN" in step["run"]
+    assert "X-Access-Token: $ACCESS_TOKEN" in step["run"]
 
 
 def test_requirements_txt_lists_every_runtime_dependency():

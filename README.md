@@ -102,14 +102,14 @@ Open <http://localhost:8000> for the playground. It reads the same `.env` as the
 ```bash
 curl http://localhost:8000/api/reproduce \
   -H "Content-Type: application/json" \
-  -H "X-Access-Token: $APP_ACCESS_TOKEN" \
+  -H "X-Access-Token: $ACCESS_TOKEN" \
   -d '{"repo_url": "https://github.com/owner/repo", "commit": null, "issue": "..."}'
 ```
 
 `repo_url` must start with `https://`, and `issue` is always treated as text, never as a file path.
 
 **Before you expose it**
-- **Set `APP_ACCESS_TOKEN` on any public deployment.** `POST /api/reproduce` then requires it in the `X-Access-Token` header, and the page has a field for it. Without it, anyone who can reach the service can spend your LLM and E2B credits. `/health` and the page itself stay open. Generate a long ASCII token with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. For local use, pass `--host 127.0.0.1`.
+- **Set `ACCESS_TOKEN` on any public deployment.** `POST /api/reproduce` then requires it in the `X-Access-Token` header, and the page has a field for it. Without it, anyone who can reach the service can spend your LLM and E2B credits. `/health` and the page itself stay open. Generate a long ASCII token with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. For local use, pass `--host 127.0.0.1`.
 - **With the `docker` backend,** installing a repository's dependencies runs its code on your machine during `docker build`, **with network access**. Don't expose that setup publicly. The `e2b` backend installs inside E2B instead. With `docker`, also run the server as a non-root user.
 - **One run at a time**, with others refused with HTTP 429. Use a single worker process, because the limit is per process.
 - **Requests stay open for the whole run**, which can take minutes. Raise any proxy timeout to match.
@@ -119,7 +119,7 @@ curl http://localhost:8000/api/reproduce \
 The root [`Dockerfile`](./Dockerfile) serves the web app on `$PORT` (default 7860) with `SANDBOX_BACKEND=e2b`, so the host needs no Docker daemon for running tests.
 
 1. Create a web service from this repository using the Docker runtime.
-2. Set the environment variables `E2B_API_KEY`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` and `APP_ACCESS_TOKEN`. A local Ollama URL will not work from the cloud.
+2. Set the environment variables `E2B_API_KEY`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` and `ACCESS_TOKEN`. A local Ollama URL will not work from the cloud.
 3. Set the health check path to `/health`.
 
 ### 5. Run Test Suite

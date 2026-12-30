@@ -33,4 +33,4 @@ def offline_sandbox_settings(monkeypatch):
     """Importing src.main loads .env; tests must not pick up a real E2B setup from it."""
     monkeypatch.delenv("SANDBOX_BACKEND", raising=False)
     monkeypatch.delenv("E2B_API_KEY", raising=False)
-    monkeypatch.delenv("APP_ACCESS_TOKEN", raising=False)
+    monkeypatch.delenv("ACCESS_TOKEN", raising=False)

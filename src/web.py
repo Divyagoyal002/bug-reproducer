@@ -1,6 +1,6 @@
 """Web UI and API over the pipeline: uvicorn src.web:app --host 127.0.0.1 --port 8000
 
-Set APP_ACCESS_TOKEN before exposing it: without it, anyone can start a run.
+Set ACCESS_TOKEN before exposing it: without it, anyone can start a run.
 """
 
 import hmac
@@ -23,8 +23,8 @@ def health() -> dict[str, str]:
 
 
 def require_token(x_access_token: str = Header(default="")) -> None:
-    """No-op unless APP_ACCESS_TOKEN is set. A dependency, so it runs before body validation."""
-    expected = os.environ.get("APP_ACCESS_TOKEN", "").strip()
+    """No-op unless ACCESS_TOKEN is set. A dependency, so it runs before body validation."""
+    expected = os.environ.get("ACCESS_TOKEN", "").strip()
     # Compare bytes: compare_digest rejects non-ASCII strings. Headers arrive latin-1 decoded.
     if expected and not hmac.compare_digest(x_access_token.encode("latin-1"), expected.encode()):
         raise HTTPException(status_code=401, detail="Invalid or missing access token")
@@ -78,7 +78,7 @@ Actual: the multi-line tag or comment is still in the output.
 CURL_SNIPPET = """\
 curl -sS -X POST "__ORIGIN__/api/reproduce" \\
   -H "Content-Type: application/json" \\
-  -H "X-Access-Token: $APP_ACCESS_TOKEN" \\
+  -H "X-Access-Token: $ACCESS_TOKEN" \\
   --data-binary @- <<'JSON'
 {
   "repo_url": "https://github.com/pallets/markupsafe",
@@ -109,7 +109,7 @@ jobs:
       - name: Reproduce the bug and comment the result
         env:
           REPRO_URL: __ORIGIN__
-          APP_ACCESS_TOKEN: ${{ secrets.REPRO_ACCESS_TOKEN }}
+          ACCESS_TOKEN: ${{ secrets.REPRO_ACCESS_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           # Untrusted text: keep it in env, never paste it into the script.
           ISSUE_TITLE: ${{ github.event.issue.title }}
@@ -122,7 +122,7 @@ jobs:
           curl --fail-with-body -sS --retry 3 --retry-delay 60 --max-time 900 \
             -X POST "$REPRO_URL/api/reproduce" \
             -H "Content-Type: application/json" \
-            -H "X-Access-Token: $APP_ACCESS_TOKEN" \
+            -H "X-Access-Token: $ACCESS_TOKEN" \
             --data-binary @- -o report.json
           jq -r '"**Reproduction: \(.status)**\n\n~~~~text\n\(.summary)\n~~~~",
             (if .status == "REPRODUCED"
