@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 MODES = ("LOCAL_LLM", "GROQ", "CLAUDE")
-DEFAULT_MODE = "CLAUDE"
+DEFAULT_MODE = "LOCAL_LLM"  # this branch is the local edition
 
 OLLAMA_URL = "http://localhost:11434/v1"
 OLLAMA_MODEL = "qwen2.5-coder:7b"

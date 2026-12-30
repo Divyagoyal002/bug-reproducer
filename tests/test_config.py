@@ -60,10 +60,12 @@ def test_each_mode_reads_only_its_own_block(env, mode, prefix):
     assert settings.model == "my-model"
 
 
-def test_mode_defaults_to_claude(monkeypatch):
+def test_mode_defaults_to_local_llm(monkeypatch):
     monkeypatch.delenv("MODE")
 
-    assert config.load_settings().mode == "CLAUDE"
+    settings = config.load_settings()
+
+    assert (settings.mode, settings.sandbox_backend) == ("LOCAL_LLM", "docker")
 
 
 @pytest.mark.parametrize("value", ["openai", "LOCAL", "claude-haiku-4-5"])

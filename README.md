@@ -1,6 +1,6 @@
-# Autonomous Bug Reproducer Agent: Local Open-Weight Edition (`Ollama + Qwen2.5-Coder + Local Docker`)
+# Autonomous Bug Reproducer Agent: Local Open-Weight Edition (`MODE=LOCAL_LLM` · Ollama + Docker)
 
-> **You are on the `local-qwen-ollama` branch.** It runs entirely on your machine with an open-weight model: no API keys and no API cost. It is tuned for an 8 GB MacBook Air M2. For hosted models or E2B, use `main`.
+> **You are on the `local-qwen-ollama` branch.** `MODE` defaults to `LOCAL_LLM`, which runs `qwen2.5-coder:7b` on Ollama and tests in local Docker: no API keys and no API cost. It is tuned for an 8 GB MacBook Air M2. `MODE=GROQ` and `MODE=CLAUDE` still work as described [below](#2-pick-a-provider-with-mode).
 
 ## Mac M2 Setup
 
@@ -36,11 +36,11 @@ or start the web playground at <http://127.0.0.1:8000>:
 uvicorn src.web:app --host 127.0.0.1 --port 8000
 ```
 
-**Have a `.env` from `main`?** It overrides this branch's defaults, so hosted settings in it would still be used and billed. Shell variables take precedence over `.env`, so run this before step 3:
+**Have a `.env` from `main`?** Its `MODE`, `SANDBOX_BACKEND` and access token override this branch's defaults, so a run could still use paid services. An unknown `MODE` stops the run with an error. Shell variables take precedence over `.env`, so run this before step 3:
 ```bash
-export LLM_BASE_URL=http://localhost:11434/v1 LLM_API_KEY=ollama LLM_MODEL=qwen2.5-coder:7b
-export SANDBOX_BACKEND=docker APP_ACCESS_TOKEN=
+export MODE=LOCAL_LLM SANDBOX_BACKEND=docker APP_ACCESS_TOKEN= ACCESS_TOKEN=
 ```
+In this mode, `LLM_*` values that point at Anthropic or Groq are ignored. Remove any that point at OpenAI or another hosted server, because those are still used.
 
 ### Tuning for 8 GB
 | Setting | Value |
@@ -98,9 +98,9 @@ One `.env` file holds all three provider blocks, and `MODE` (not case-sensitive)
 
 | `MODE` | Model served by | Settings (default) | Tests run in |
 | --- | --- | --- | --- |
-| `CLAUDE` (default) | Anthropic | `CLAUDE_BASE_URL`, `CLAUDE_API_KEY`, `CLAUDE_MODEL` (`claude-haiku-4-5`) | E2B |
+| `CLAUDE` | Anthropic | `CLAUDE_BASE_URL`, `CLAUDE_API_KEY`, `CLAUDE_MODEL` (`claude-haiku-4-5`) | E2B |
 | `GROQ` | Groq | `GROQ_BASE_URL`, `GROQ_API_KEY`, `GROQ_MODEL` (`openai/gpt-oss-120b`) | E2B |
-| `LOCAL_LLM` | Ollama | `OLLAMA_BASE_URL`, `OLLAMA_API_KEY` (`ollama`), `OLLAMA_MODEL` (`qwen2.5-coder:7b`) | Docker |
+| `LOCAL_LLM` (default) | Ollama | `OLLAMA_BASE_URL`, `OLLAMA_API_KEY` (`ollama`), `OLLAMA_MODEL` (`qwen2.5-coder:7b`) | Docker |
 
 With `CLAUDE` or `GROQ`, issue text and the code the agent reads are sent to that provider.
 
