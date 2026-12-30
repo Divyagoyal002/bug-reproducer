@@ -18,6 +18,7 @@ SYSTEM = (
     "You reproduce bugs in a Python repository by writing one failing pytest test. "
     "You never fix the bug. Be brief."
 )
+VERIFIER_SYSTEM = "You are a strict reviewer of bug reproduction tests."
 
 TOOLS = [
     {
@@ -63,11 +64,11 @@ def clip(text: str, limit: int) -> str:
     return text[:head] + marker + text[-(limit - len(marker) - head) :]
 
 
-def _messages(*sections: tuple[str, str]) -> list[dict]:
+def _messages(*sections: tuple[str, str], system: str = SYSTEM) -> list[dict]:
     body = "\n\n".join(f"## {title}\n{text}" for title, text in sections if text)
     return [
-        {"role": "system", "content": SYSTEM},
-        {"role": "user", "content": clip(body, MAX_PROMPT_CHARS - len(SYSTEM))},
+        {"role": "system", "content": system},
+        {"role": "user", "content": clip(body, MAX_PROMPT_CHARS - len(system))},
     ]
 
 
@@ -128,25 +129,36 @@ def write(state) -> list[dict]:
         ("Why it was rejected", clip(state.feedback, FEEDBACK_CHARS)),
         (
             "Task",
-            "Write a complete test file with one test function. It must FAIL because of the "
-            "bug and pass once the bug is fixed: call the real repository code and assert the "
-            "correct behaviour. Import from the repository root (or src/). Do not mock the "
-            "code under test. No network access. Reply with one ```python code block only.",
+            "Write a complete test file with one test function. Do NOT wrap the buggy call in "
+            "`pytest.raises(...)` or `try/except` to catch the bug. Write a test asserting the "
+            "EXPECTED non-buggy behavior (e.g., `assert fn(...) == expected_value`), so `pytest` "
+            "FAILS (`exit_code == 1`) while the bug exists and PASSES once fixed. Call the real "
+            "repository code with valid inputs from the issue and never raise the error "
+            "yourself. Import from the repository root (or src/). Do not mock the code under "
+            "test. No network access. Reply with one ```python code block only.",
         ),
     )
 
 
-def verify(issue: str, test_code: str, stdout: str, stderr: str) -> list[dict]:
+def verify(issue: str, test_code: str, stdout: str, stderr: str, origin: str) -> list[dict]:
     return _messages(
         ("Issue", clip(issue, ISSUE_CHARS)),
-        ("Test", clip(test_code, TEST_CHARS)),
+        ("test_repro.py", clip(test_code, TEST_CHARS)),
         ("pytest stdout", stdout[-3500:]),
         ("pytest stderr", stderr[-800:]),
+        ("Where the exception was raised", origin),
         (
             "Task",
-            "Does this failure reproduce the bug in the issue? Answer matches_issue=false if "
-            "it is caused by a mistake in the test (typo, wrong arguments, bad mock, wrong "
-            "expected value), if the test does not exercise the repository code, or if the "
-            "error differs from the one reported. Give a one-sentence reason.",
+            "A good reproduction test calls the repository code and fails because of the "
+            "reported bug. Fill in: reported_problem (what the issue says goes wrong), "
+            "observed_failure (what the output shows and where), then is_valid.\n"
+            "is_valid MUST be true when pytest failed on an unhandled exception or a failed "
+            "assertion about the repository code's behaviour AND it is the reported problem. "
+            "An exception raised in repository code by a normal call is the code's fault, not "
+            "the test's.\n"
+            "Otherwise is_valid is false: the failure is a different problem, or it comes from "
+            "a mistake in test_repro.py (syntax or import error, wrong arguments, its own "
+            "raise statement, or an expected value that contradicts the issue).",
         ),
+        system=VERIFIER_SYSTEM,
     )

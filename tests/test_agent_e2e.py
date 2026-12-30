@@ -56,7 +56,9 @@ class ScriptedLLM:
         self.prompts.append(messages)
         self.verifier_calls += 1
         matches = self.verdicts[min(self.verifier_calls, len(self.verdicts)) - 1]
-        return Verdict(reason="scripted verdict", matches_issue=matches)
+        return Verdict(
+            reported_problem="scripted", observed_failure="scripted verdict", is_valid=matches
+        )
 
 
 @pytest.fixture

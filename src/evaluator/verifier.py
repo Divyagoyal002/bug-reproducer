@@ -21,13 +21,22 @@ _EXIT_REASONS = {
 }
 _IMPORT_ERRORS = ("ImportError", "ModuleNotFoundError")
 _OWN_ERRORS = ("NameError", "UnboundLocalError", "SyntaxError", "IndentationError", *_IMPORT_ERRORS)
+# Python's wording when a call does not match the function's signature.
+_BAD_CALL = re.compile(
+    r"^E\s+TypeError: .*(?:positional argument|keyword argument|keyword-only argument"
+    r"|multiple values for|takes no arguments)",
+    re.MULTILINE,
+)
 # pytest ends each traceback with "<file>:<line>: <ExceptionName>".
-_CRASH_LINE = re.compile(r"^(\S+\.py):\d+: ([A-Za-z_][\w.]*)$", re.MULTILINE)
+_CRASH_LINE = re.compile(r"^(\S+\.py):(\d+): ([A-Za-z_][\w.]*)$", re.MULTILINE)
+_TEST_FILE = "sandbox/test_repro.py"
 
 
 class Verdict(BaseModel):
-    reason: str
-    matches_issue: bool
+    # Field order matters: a small model judges better after restating both sides.
+    reported_problem: str
+    observed_failure: str
+    is_valid: bool
 
 
 @dataclass
@@ -37,7 +46,21 @@ class Verification:
     matched_traceback: str | None = None
 
 
-def gate(issue: str, result: ExecutionResult) -> str | None:
+def _is_own_error(issue: str, test_code: str, output: str, line: int, error: str) -> bool:
+    """Is an exception raised on a line of test_repro.py certainly the test's own fault?"""
+    lines = test_code.splitlines()
+    source = lines[line - 1].strip() if 0 < line <= len(lines) else ""
+    if re.match(r"(raise|pytest\.fail)\b", source):
+        return True
+    # An issue about an import or signature failure may surface on the test's own line.
+    if error == "TypeError":
+        return bool(_BAD_CALL.search(output)) and error not in issue
+    if error in _IMPORT_ERRORS:
+        return error not in issue
+    return error in _OWN_ERRORS
+
+
+def gate(issue: str, result: ExecutionResult, test_code: str = "") -> str | None:
     """Deterministic rejection. Returns the reason, or None if the model should judge."""
     if result.timed_out:
         return "The test timed out. Avoid loops, waiting and network calls."
@@ -52,15 +75,28 @@ def gate(issue: str, result: ExecutionResult) -> str | None:
     crashes = _CRASH_LINE.findall(result.stdout)
     own = [
         error
-        for file, error in crashes
-        if file.endswith("sandbox/test_repro.py")
-        and error in _OWN_ERRORS
-        # An issue about an import failure may legitimately surface on the test's import.
-        and not (error in _IMPORT_ERRORS and error in issue)
+        for file, line, error in crashes
+        if file.endswith(_TEST_FILE) and _is_own_error(issue, test_code, output, int(line), error)
     ]
     if crashes and len(own) == len(crashes):
         return f"{own[0]} raised by the test file itself, not by the repository. Fix the test."
     return None
+
+
+def raised_at(stdout: str) -> str:
+    """Say in words where pytest reports each exception, so the model need not infer it."""
+    facts = []
+    for file, line, error in _CRASH_LINE.findall(stdout):
+        if file.endswith(_TEST_FILE):
+            where = "test_repro.py (the test file)"
+            if error == "AssertionError":
+                where += ", by an assert checking the result"
+        elif "site-packages" in file or file.startswith("/usr/"):
+            where = f"a library ({file}:{line})"
+        else:
+            where = f"the repository's source code ({file}:{line})"
+        facts.append(f"{error} was raised in {where}.")
+    return "\n".join(dict.fromkeys(facts))
 
 
 def extract_traceback(result: ExecutionResult) -> str:
@@ -80,12 +116,14 @@ def verify(
     timeout: float | None = None,
 ) -> Verification:
     """Raises LLMError if the model endpoint fails."""
-    if reason := gate(issue, result):
+    if reason := gate(issue, result, test_code):
         return Verification(False, reason)
-    messages = prompts.verify(issue, test_code, result.stdout, result.stderr)
+    messages = prompts.verify(
+        issue, test_code, result.stdout, result.stderr, raised_at(result.stdout)
+    )
     try:
         verdict = llm.structured(messages, Verdict, timeout=timeout)
     except ValueError:  # includes pydantic.ValidationError
         return Verification(False, "The verifier did not return a readable verdict.")
-    traceback = extract_traceback(result) if verdict.matches_issue else None
-    return Verification(verdict.matches_issue, verdict.reason, traceback)
+    traceback = extract_traceback(result) if verdict.is_valid else None
+    return Verification(verdict.is_valid, verdict.observed_failure, traceback)

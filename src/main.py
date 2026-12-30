@@ -1,5 +1,10 @@
 """CLI: python -m src.main --repo <url|path> --issue <text|file> [--commit SHA]"""
 
+# ruff: noqa: E402  (.env must be loaded before the imports that follow)
+from dotenv import load_dotenv
+
+load_dotenv()
+
 import argparse
 import logging
 import sys
@@ -7,7 +12,7 @@ import time
 from pathlib import Path
 
 from src.agent.graph import MAX_RUN_SECONDS, GraphState, ReproAgent
-from src.agent.llm import LLM, LLMClient
+from src.agent.llm import LLM, create_llm
 from src.sandbox.runner import DockerSandbox
 from src.sandbox.workspace import Workspace, WorkspaceError, prepare_workspace
 from src.schemas import ReportStatus, ReproReport
@@ -94,7 +99,7 @@ def main(argv: list[str] | None = None, llm: LLM | None = None) -> int:
         print("Preparing workspace and image...", file=sys.stderr)
         workspace = prepare_workspace(args.repo, args.commit)
         agent = ReproAgent(
-            llm or LLMClient(),
+            llm or create_llm(),
             DockerSandbox(image=workspace.image),
             workspace.path,
             max_seconds=args.max_seconds,
