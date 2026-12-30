@@ -16,7 +16,8 @@ FEEDBACK_CHARS = 600
 
 SYSTEM = (
     "You reproduce bugs in a Python repository by writing one failing pytest test. "
-    "You never fix the bug. Be brief."
+    "You never fix the bug. Never guess a module path or name: inspect the repository "
+    "files before importing from them. Be brief."
 )
 VERIFIER_SYSTEM = "You are a strict reviewer of bug reproduction tests."
 
@@ -112,7 +113,8 @@ def explore(state) -> list[dict]:
         (
             "Task",
             "Call read_file on the code you need to understand before writing the test, "
-            "or search_code for something new. If you have enough, reply DONE.",
+            "or search_code for something new. You must have read the file that defines "
+            "everything the test will import. If you have, reply DONE.",
         ),
     )
 
@@ -134,7 +136,8 @@ def write(state) -> list[dict]:
             "EXPECTED non-buggy behavior (e.g., `assert fn(...) == expected_value`), so `pytest` "
             "FAILS (`exit_code == 1`) while the bug exists and PASSES once fixed. Call the real "
             "repository code with valid inputs from the issue and never raise the error "
-            "yourself. Import from the repository root (or src/). Do not mock the code under "
+            "yourself. Import from the repository root (or src/), and only modules and names "
+            "you can see in the Repository code section. Do not mock the code under "
             "test. No network access. Reply with one ```python code block only.",
         ),
     )

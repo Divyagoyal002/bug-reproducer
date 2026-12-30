@@ -1,4 +1,58 @@
-# Autonomous Bug Reproducer Agent
+# Autonomous Bug Reproducer Agent: Local Open-Weight Edition (`Ollama + Qwen2.5-Coder + Local Docker`)
+
+> **You are on the `local-qwen-ollama` branch.** It runs entirely on your machine with an open-weight model: no API keys and no API cost. It is tuned for an 8 GB MacBook Air M2. For hosted models or E2B, use `main`.
+
+## Mac M2 Setup
+
+One-time install (needs Python 3.11+, the `docker` CLI, [Colima](https://github.com/abiosoft/colima) and [Ollama](https://ollama.com)):
+
+```bash
+python3 -m venv venv
+source venv/bin/activate
+pip install -e ".[dev]"
+```
+
+**1. Start Docker**
+```bash
+colima start --cpu 2 --memory 1.5
+```
+
+**2. Start Ollama with an 8k context, then pull the model**
+```bash
+OLLAMA_CONTEXT_LENGTH=8192 ollama serve    # terminal 1, stays running
+ollama pull qwen2.5-coder:7b               # terminal 2
+```
+If `ollama serve` reports that the address is already in use, quit the Ollama menu bar app first: it does not pick up the context length set here.
+
+**3. Run it** (terminal 2, with the virtual environment active)
+```bash
+python -m src.main \
+  --repo https://github.com/pallets/markupsafe \
+  --commit 2.1.1 \
+  --issue "Markup.striptags() breaks when a quoted attribute value contains '>'."
+```
+or start the web playground at <http://127.0.0.1:8000>:
+```bash
+uvicorn src.web:app --host 127.0.0.1 --port 8000
+```
+
+**Have a `.env` from `main`?** It overrides this branch's defaults, so hosted settings in it would still be used and billed. Shell variables take precedence over `.env`, so run this before step 3:
+```bash
+export LLM_BASE_URL=http://localhost:11434/v1 LLM_API_KEY=ollama LLM_MODEL=qwen2.5-coder:7b
+export SANDBOX_BACKEND=docker APP_ACCESS_TOKEN=
+```
+
+### Tuning for 8 GB
+| Setting | Value |
+| --- | --- |
+| Agent time budget (`--max-seconds`) | 300 s, not counting clone and image build |
+| Ollama context length | 8192. Prompts are sized for this; at 4096, long ones can be truncated |
+| File reads | At most 150 lines per call |
+| Test output kept | Last 4,000 characters of each stream |
+
+The model and the Colima VM share 8 GB, so close other memory-heavy apps during a run.
+
+## About
 
 An autonomous, sandboxed AI engineering agent that accepts a Python repository and a bug report/issue description, explores the codebase using read-only tools, drafts a minimal failing `pytest` test case, executes it inside an isolated Docker container, and verifies that the captured traceback matches the reported bug.
 
@@ -80,7 +134,7 @@ python -m src.main \
 
 ### 4. Run the Web App
 ```bash
-uvicorn src.web:app --host 0.0.0.0 --port 8000
+uvicorn src.web:app --host 127.0.0.1 --port 8000
 ```
 Open <http://localhost:8000> for the playground. It reads the same `.env` as the CLI.
 

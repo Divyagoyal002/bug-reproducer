@@ -14,7 +14,8 @@ TRACEBACK_CHARS = 2000
 _EXIT_REASONS = {
     0: "The test passed, so the bug was not triggered. Assert the correct behaviour so that "
     "the test fails while the bug is present.",
-    2: "pytest could not collect the test (syntax or import error). Fix the test.",
+    2: "pytest could not collect the test (syntax or import error). Fix the test, and import "
+    "only modules and names that appear in the repository files.",
     3: "pytest hit an internal or plugin error. Simplify the test.",
     4: "pytest usage or conftest error; no test ran.",
     5: "pytest found no tests. Define a function named test_*.",

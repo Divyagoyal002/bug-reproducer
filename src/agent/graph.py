@@ -19,7 +19,8 @@ from src.tools.repo_tools import SecurityError, read_file, search_code
 
 log = logging.getLogger(__name__)
 
-MAX_RUN_SECONDS = 180
+# Headroom for a 7B model on an 8 GB machine to write and verify a test.
+MAX_RUN_SECONDS = 300
 EXPLORE_ROUNDS = 2
 CALLS_PER_REPLY = 3
 MATCHES_SHOWN = 12
