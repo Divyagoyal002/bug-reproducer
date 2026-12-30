@@ -1,9 +1,14 @@
+import os
 import tempfile
 from pathlib import Path
 
 import pytest
 
 from src.sandbox.runner import DEFAULT_WORK_DIR, DockerSandbox
+
+# Set before test modules are imported: src.web checks MODE at import, and a developer's .env
+# must not decide whether the tests can run.
+os.environ["MODE"] = "LOCAL_LLM"
 
 
 @pytest.fixture
@@ -29,8 +34,12 @@ def sandbox():
 
 
 @pytest.fixture(autouse=True)
-def offline_sandbox_settings(monkeypatch):
-    """Importing src.main loads .env; tests must not pick up a real E2B setup from it."""
-    monkeypatch.delenv("SANDBOX_BACKEND", raising=False)
-    monkeypatch.delenv("E2B_API_KEY", raising=False)
-    monkeypatch.delenv("ACCESS_TOKEN", raising=False)
+def offline_settings(monkeypatch):
+    """src.config loads .env; tests must not pick up a real provider or sandbox from it."""
+    for prefix in ("LLM", "OLLAMA", "GROQ", "CLAUDE"):
+        for suffix in ("BASE_URL", "API_KEY", "MODEL"):
+            monkeypatch.delenv(f"{prefix}_{suffix}", raising=False)
+    for name in ("SANDBOX_BACKEND", "E2B_API_KEY", "APP_ACCESS_TOKEN", "ACCESS_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    # The local mode needs no key and uses Docker, which the tests stub or skip.
+    monkeypatch.setenv("MODE", "LOCAL_LLM")

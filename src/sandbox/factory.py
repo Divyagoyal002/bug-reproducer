@@ -1,7 +1,6 @@
-"""Pick where reproduction tests run: local Docker (default) or E2B cloud sandboxes."""
+"""Pick where reproduction tests run: local Docker or E2B cloud sandboxes."""
 
-import os
-
+from src.config import load_settings
 from src.sandbox.e2b_runner import E2BSandbox
 from src.sandbox.runner import IMAGE_TAG, DockerSandbox
 
@@ -9,7 +8,7 @@ BACKENDS = ("docker", "e2b")
 
 
 def sandbox_backend() -> str:
-    name = (os.environ.get("SANDBOX_BACKEND") or "docker").strip().lower()
+    name = load_settings().sandbox_backend
     if name not in BACKENDS:
         raise ValueError(f"SANDBOX_BACKEND must be 'docker' or 'e2b', not {name!r}")
     return name

@@ -1,10 +1,5 @@
 """CLI: python -m src.main --repo <url|path> --issue <text|file> [--commit SHA]"""
 
-# ruff: noqa: E402  (.env must be loaded before the imports that follow)
-from dotenv import load_dotenv
-
-load_dotenv()
-
 import argparse
 import logging
 import sys
@@ -13,6 +8,7 @@ from pathlib import Path
 
 from src.agent.graph import MAX_RUN_SECONDS, GraphState, ReproAgent
 from src.agent.llm import LLM, create_llm
+from src.config import load_settings
 from src.sandbox.factory import get_sandbox, sandbox_backend
 from src.sandbox.workspace import Workspace, WorkspaceError, checkout, prepare_workspace
 from src.schemas import ReportStatus, ReproReport
@@ -124,6 +120,10 @@ def main(argv: list[str] | None = None, llm: LLM | None = None) -> int:
         help="time budget for the agent loop, excluding clone and image build",
     )
     args = parser.parse_args(argv)
+    try:
+        load_settings()
+    except ValueError as exc:
+        parser.error(str(exc))
     logging.basicConfig(format="%(message)s", level=logging.WARNING)
     logging.getLogger("src").setLevel(logging.INFO)
 

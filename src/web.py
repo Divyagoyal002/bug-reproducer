@@ -1,20 +1,21 @@
 """Web UI and API over the pipeline: uvicorn src.web:app --host 127.0.0.1 --port 8000
 
-Set ACCESS_TOKEN before exposing it: without it, anyone can start a run.
+Set APP_ACCESS_TOKEN before exposing it: without it, anyone can start a run.
 """
 
 import hmac
 import json
-import os
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 
-from src.agent.llm import DEFAULT_MODEL
+from src.config import load_settings
 from src.sandbox.factory import sandbox_backend
 from src.schemas import MAX_ITERATIONS
 from src.service import Busy, ReproduceRequest, RunResponse, run_request
+
+load_settings()  # an unknown MODE should stop the server at startup, not on the first request
 
 app = FastAPI(title="Bug Reproducer")
 
@@ -22,13 +23,10 @@ app = FastAPI(title="Bug Reproducer")
 class AppConfig(BaseModel):
     """What the page may show about the server. It is public, so never add secrets here."""
 
+    mode: str
     model: str
     sandbox_backend: str
     auth_required: bool
-
-
-def _access_token() -> str:
-    return os.environ.get("ACCESS_TOKEN", "").strip()
 
 
 @app.get("/health")
@@ -42,16 +40,18 @@ def config() -> AppConfig:
         backend = sandbox_backend()
     except ValueError:
         backend = "invalid"
+    settings = load_settings()
     return AppConfig(
-        model=os.environ.get("LLM_MODEL") or DEFAULT_MODEL,
+        mode=settings.mode,
+        model=settings.model,
         sandbox_backend=backend,
-        auth_required=bool(_access_token()),
+        auth_required=bool(settings.access_token),
     )
 
 
 def require_token(x_access_token: str = Header(default="")) -> None:
-    """No-op unless ACCESS_TOKEN is set. A dependency, so it runs before body validation."""
-    expected = _access_token()
+    """No-op unless an access token is set. A dependency, so it runs before body validation."""
+    expected = load_settings().access_token
     # Compare bytes: compare_digest rejects non-ASCII strings. Headers arrive latin-1 decoded.
     if expected and not hmac.compare_digest(x_access_token.encode("latin-1"), expected.encode()):
         raise HTTPException(status_code=401, detail="Invalid or missing access token")
@@ -124,7 +124,7 @@ jobs:
       - name: Reproduce the bug and comment the result
         env:
           REPRO_URL: __ORIGIN__
-          ACCESS_TOKEN: ${{ secrets.REPRO_ACCESS_TOKEN }}
+          APP_ACCESS_TOKEN: ${{ secrets.REPRO_ACCESS_TOKEN }}
           GH_TOKEN: ${{ github.token }}
           # Untrusted text: keep it in env, never paste it into the script.
           ISSUE_TITLE: ${{ github.event.issue.title }}
@@ -139,7 +139,7 @@ jobs:
           curl --fail-with-body -sS --retry 3 --retry-delay 60 --max-time 900 \
             -X POST "$REPRO_URL/api/reproduce" \
             -H "Content-Type: application/json" \
-            -H "X-Access-Token: $ACCESS_TOKEN" \
+            -H "X-Access-Token: $APP_ACCESS_TOKEN" \
             --data-binary @- -o report.json
           jq -r '"**Reproduction: \(.status)**\n\n~~~~text\n\(.summary)\n~~~~",
             (if .status == "REPRODUCED"
@@ -339,7 +339,10 @@ _TEMPLATE = r"""<!DOCTYPE html>
 
 <section class="view" data-view="playground">
   <div class="view-head">
-    <h1>Playground</h1>
+    <div class="pills">
+      <h1>Playground</h1>
+      <span class="pill" id="config-mode" hidden></span>
+    </div>
     <p>Turn a bug report into a verified, failing pytest.</p>
   </div>
   <div class="workbench">
@@ -530,7 +533,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
         <tr><td><code>GET /health</code></td><td>None</td>
           <td><code>{"status": "ok"}</code></td></tr>
         <tr><td><code>GET /api/config</code></td><td>None</td>
-          <td><code>{"model", "sandbox_backend", "auth_required"}</code></td></tr>
+          <td><code>{"mode", "model", "sandbox_backend", "auth_required"}</code></td></tr>
         <tr><td><code>POST /api/reproduce</code></td>
           <td><code>X-Access-Token</code>, if the server sets one</td>
           <td>The report below. 401 bad token, 422 bad input, 429 a run is in progress.</td></tr>
@@ -719,6 +722,8 @@ async function loadConfig() {
     if (!response.ok) throw new Error(response.status);
     const config = await response.json();
     authRequired = config.auth_required;
+    $("config-mode").textContent = "MODE: " + config.mode;
+    $("config-mode").hidden = false;
   } catch {
     authRequired = null;  // the badge says the status is unknown
   }
@@ -1071,7 +1076,7 @@ function renderSnippets() {
   $("curl-snippet").textContent = [
     `curl -sS -X POST "${url}" \\`,
     `  -H "Content-Type: application/json" \\`,
-    `  -H "X-Access-Token: $ACCESS_TOKEN" \\`,
+    `  -H "X-Access-Token: $APP_ACCESS_TOKEN" \\`,
     `  --data-binary @- <<'JSON'`,
     JSON.stringify(body, null, 2),
     "JSON",
@@ -1090,7 +1095,7 @@ function renderSnippets() {
     "response = requests.post(",
     `    "${url}",`,
     "    json=payload,",
-    '    headers={"X-Access-Token": os.environ.get("ACCESS_TOKEN", "")},',
+    '    headers={"X-Access-Token": os.environ.get("APP_ACCESS_TOKEN", "")},',
     "    timeout=900,  # the reply arrives only when the run finishes",
     ")",
     "response.raise_for_status()",

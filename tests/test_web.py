@@ -211,17 +211,22 @@ def test_page_has_the_workbench_actions():
 
 @pytest.mark.parametrize("token", ["", "s3cret-access-token"])
 def test_config_reports_settings_and_never_secrets(monkeypatch, token):
-    secrets = {"LLM_API_KEY": "sk-llm-secret", "E2B_API_KEY": "e2b-secret"}
+    secrets = {
+        "LLM_API_KEY": "sk-llm-secret",
+        "CLAUDE_API_KEY": "sk-claude-secret",
+        "GROQ_API_KEY": "gsk-groq-secret",
+        "E2B_API_KEY": "e2b-secret",
+    }
     for name, value in secrets.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setenv("LLM_MODEL", "claude-haiku-4-5")
-    monkeypatch.setenv("SANDBOX_BACKEND", "e2b")
+    monkeypatch.setenv("MODE", "claude")
     monkeypatch.setenv("ACCESS_TOKEN", token)
 
     response = client.get("/api/config")
 
     assert response.status_code == 200  # needs no token
     assert response.json() == {
+        "mode": "CLAUDE",
         "model": "claude-haiku-4-5",
         "sandbox_backend": "e2b",
         "auth_required": bool(token),
@@ -231,8 +236,8 @@ def test_config_reports_settings_and_never_secrets(monkeypatch, token):
 
 
 def test_config_defaults_and_a_bad_backend(monkeypatch):
-    monkeypatch.delenv("LLM_MODEL", raising=False)
     assert client.get("/api/config").json() == {
+        "mode": "LOCAL_LLM",
         "model": "qwen2.5-coder:7b",
         "sandbox_backend": "docker",
         "auth_required": False,
@@ -272,7 +277,7 @@ def test_workflow_never_puts_issue_text_into_the_shell_script():
     assert "${{" not in step["run"]
     assert step["env"]["ISSUE_TITLE"] == "${{ github.event.issue.title }}"
     assert step["env"]["ISSUE_BODY"] == "${{ github.event.issue.body }}"
-    assert "X-Access-Token: $ACCESS_TOKEN" in step["run"]
+    assert "X-Access-Token: $APP_ACCESS_TOKEN" in step["run"]
 
 
 def test_requirements_txt_lists_every_runtime_dependency():

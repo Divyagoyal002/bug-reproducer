@@ -1,7 +1,7 @@
-"""Thin model clients: native Anthropic for `claude-*`, OpenAI-compatible for the rest."""
+"""Thin model clients: native Anthropic in CLAUDE mode, OpenAI-compatible for the rest."""
 
 import json
-import os
+import logging
 from dataclasses import dataclass, field
 from typing import Protocol, TypeVar
 
@@ -9,9 +9,13 @@ import anthropic
 import openai
 from pydantic import BaseModel
 
-DEFAULT_MODEL = "qwen2.5-coder:7b"
-DEFAULT_BASE_URL = "http://localhost:11434/v1"
+from src.config import CLAUDE_MODEL, OLLAMA_MODEL, OLLAMA_URL, load_settings
+
+log = logging.getLogger(__name__)
+
 MAX_OUTPUT_TOKENS = 1200
+# Groq's reasoning models spend part of the output limit on thinking.
+GROQ_MAX_OUTPUT_TOKENS = 4000
 TEMPERATURE = 0.2
 # Higher than MAX_OUTPUT_TOKENS: on Claude models that think by default, thinking counts too.
 CLAUDE_MAX_OUTPUT_TOKENS = 8000
@@ -91,10 +95,19 @@ class LLMClient:
         api_key: str | None = None,
         http_client=None,
     ) -> None:
-        self.model = model or os.environ.get("LLM_MODEL") or DEFAULT_MODEL
+        settings = load_settings()
+        configured = settings.mode != "CLAUDE"
+        self.model = model or (settings.model if configured else OLLAMA_MODEL)
+        # The configured key goes only to the configured URL, never to one passed in.
+        if base_url is None and configured:
+            base_url, api_key = settings.base_url, api_key or settings.api_key
+        base_url = base_url or OLLAMA_URL
+        groq = "groq.com" in base_url
+        self.max_tokens = GROQ_MAX_OUTPUT_TOKENS if groq else MAX_OUTPUT_TOKENS
         self._client = openai.OpenAI(
-            base_url=base_url or os.environ.get("LLM_BASE_URL") or DEFAULT_BASE_URL,
-            api_key=api_key or os.environ.get("LLM_API_KEY") or "ollama",  # Ollama ignores it
+            base_url=base_url,
+            # Never None: the SDK would then send OPENAI_API_KEY to this server.
+            api_key=api_key or "not-set",
             max_retries=0,  # retries would blow through the run's time budget
             http_client=http_client,
         )
@@ -105,7 +118,7 @@ class LLMClient:
                 model=self.model,
                 messages=messages,
                 temperature=TEMPERATURE,
-                max_tokens=MAX_OUTPUT_TOKENS,
+                max_tokens=self.max_tokens,
                 timeout=timeout,
                 **extra,
             )
@@ -148,19 +161,22 @@ class AnthropicClient:
 
     def __init__(
         self,
-        model: str,
+        model: str | None = None,
         base_url: str | None = None,
         api_key: str | None = None,
         http_client=None,
     ) -> None:
-        self.model = model
-        base_url = base_url or os.environ.get("LLM_BASE_URL")
+        settings = load_settings()
+        configured = settings.mode == "CLAUDE"
+        self.model = model or (settings.model if configured else CLAUDE_MODEL)
+        if base_url is None and configured:
+            base_url, api_key = settings.base_url, api_key or settings.api_key
         if base_url:  # the SDK appends /v1/messages itself
             base_url = base_url.rstrip("/").removesuffix("/v1")
         self._client = anthropic.Anthropic(
             base_url=base_url or None,
             # None lets the SDK use ANTHROPIC_API_KEY or a signed-in profile.
-            api_key=api_key or os.environ.get("LLM_API_KEY") or None,
+            api_key=api_key or None,
             max_retries=0,
             http_client=http_client,
         )
@@ -228,7 +244,17 @@ def create_llm(
     api_key: str | None = None,
     http_client=None,
 ) -> LLM:
-    """The native Anthropic client for `claude-*` models, else the OpenAI-compatible one."""
-    model = model or os.environ.get("LLM_MODEL") or DEFAULT_MODEL
-    client = AnthropicClient if model.startswith("claude-") else LLMClient
+    """The client for MODE. A `model` passed in picks the client by its name instead."""
+    if model:
+        claude = model.startswith("claude-")
+    else:
+        settings = load_settings()
+        claude = settings.mode == "CLAUDE"
+        if settings.ignored_llm_overrides:
+            log.warning(
+                "Ignoring LLM_BASE_URL, LLM_API_KEY and LLM_MODEL: they are for a different "
+                "provider than MODE=%s",
+                settings.mode,
+            )
+    client = AnthropicClient if claude else LLMClient
     return client(model, base_url, api_key, http_client)

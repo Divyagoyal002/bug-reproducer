@@ -39,41 +39,32 @@ pip install -e ".[dev]"
 cp .env.example .env
 ```
 
-### 2. Configure the LLM
-The CLI loads `.env` automatically. Variables already set in your shell take precedence. Set all three variables together, so one provider's key is never sent to another. `.env` is git-ignored, so keep real API keys there and never in `.env.example`.
+### 2. Pick a provider with `MODE`
+One `.env` file holds all three provider blocks, and `MODE` (not case-sensitive) switches between them. Any other value is an error. Variables already set in your shell take precedence over `.env`, which is git-ignored: keep real keys there and never in `.env.example`.
 
-**Local Ollama (default):** pull the model first with `ollama pull qwen2.5-coder:7b`.
-```bash
-LLM_BASE_URL=http://localhost:11434/v1
-LLM_API_KEY=ollama
-LLM_MODEL=qwen2.5-coder:7b
-```
+| `MODE` | Model served by | Settings (default) | Tests run in |
+| --- | --- | --- | --- |
+| `CLAUDE` (default) | Anthropic | `CLAUDE_BASE_URL`, `CLAUDE_API_KEY`, `CLAUDE_MODEL` (`claude-haiku-4-5`) | E2B |
+| `GROQ` | Groq | `GROQ_BASE_URL`, `GROQ_API_KEY`, `GROQ_MODEL` (`openai/gpt-oss-120b`) | E2B |
+| `LOCAL_LLM` | Ollama | `OLLAMA_BASE_URL`, `OLLAMA_API_KEY` (`ollama`), `OLLAMA_MODEL` (`qwen2.5-coder:7b`) | Docker |
 
-**Anthropic Claude:** no Ollama needed. A model name starting with `claude-` selects the native Anthropic client. Issue text and the code the agent reads are sent to Anthropic.
-```bash
-LLM_BASE_URL=https://api.anthropic.com/v1/
-LLM_API_KEY=your-anthropic-api-key
-LLM_MODEL=claude-haiku-4-5      # or claude-sonnet-5-6
-```
-`claude-sonnet-4-5` was retired on the Claude API on November 30, 2026; use `claude-sonnet-5-6` instead. To sign in without putting a key in `.env`, remove the `LLM_API_KEY` line and run:
-```bash
-ant auth login   # or set ANTHROPIC_API_KEY, ant CLI: https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart
-```
+With `CLAUDE` or `GROQ`, issue text and the code the agent reads are sent to that provider.
 
-**Hosted OpenAI:** no Ollama needed. Issue text and the code the agent reads are sent to OpenAI.
-```bash
-LLM_BASE_URL=https://api.openai.com/v1
-LLM_API_KEY=your-openai-api-key
-LLM_MODEL=gpt-4o-mini
-```
+- **Ollama:** pull the model first with `ollama pull qwen2.5-coder:7b`.
+- **Claude without a key in `.env`:** leave `CLAUDE_API_KEY` and `LLM_API_KEY` empty and run `ant auth login`, or set `ANTHROPIC_API_KEY` ([ant CLI](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart)).
+- **Groq:** `qwen/qwen3-32b` was shut down on July 17, 2026 ([Groq deprecations](https://console.groq.com/docs/deprecations)). `GROQ_BASE_URL=https://groq.com` is corrected to the API address.
 
-**Other OpenAI-compatible endpoints** (vLLM and similar): set `LLM_BASE_URL` to the server's `/v1` URL, `LLM_MODEL` to a model it serves, and `LLM_API_KEY` to whatever it expects.
+**Overrides.** `LLM_BASE_URL`, `LLM_API_KEY` and `LLM_MODEL` override the active provider, and in `CLAUDE` mode they fill in for any unset `CLAUDE_*` value. So that one provider's key is never sent to another:
+- If `LLM_BASE_URL` points at a different provider than `MODE`, all three are ignored and a warning is logged.
+- Outside `CLAUDE` mode, `LLM_API_KEY` is used only together with `LLM_BASE_URL`.
 
-**Where tests run:** set `SANDBOX_BACKEND` to choose.
+**Other OpenAI-compatible servers** (OpenAI, vLLM and similar): use `MODE=LOCAL_LLM` with `LLM_BASE_URL` set to the server's `/v1` URL, plus `LLM_MODEL` and `LLM_API_KEY`. Set `SANDBOX_BACKEND` too if you don't have Docker.
+
+**Where tests run:** `MODE` sets the default in the table above. `SANDBOX_BACKEND` overrides it.
 
 | `SANDBOX_BACKEND` | Tests run in | Needs |
 | --- | --- | --- |
-| `docker` (default) | A local, offline container | A Docker daemon |
+| `docker` | A local, offline container | A Docker daemon |
 | `e2b` | A throwaway E2B cloud sandbox | `E2B_API_KEY` |
 
 With `e2b`, the repository's files (not `.git` or `.env*`) are uploaded to E2B. Each attempt uses a new sandbox and reinstalls dependencies, which counts against the agent's time budget, so repositories with heavy dependencies can run out of time. E2B's Python version can differ from the Docker image's 3.11.
@@ -96,31 +87,31 @@ Open <http://localhost:8000> for the playground. It reads the same `.env` as the
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /` | Web workbench with four pages: Playground, Run History (kept in your browser), API & Webhooks (cURL, Python and GitHub Actions snippets) and Architecture |
-| `GET /api/config` | Returns `model`, `sandbox_backend` and `auth_required`. No token needed and no secrets |
+| `GET /api/config` | Returns `mode`, `model`, `sandbox_backend` and `auth_required`. No token needed and no secrets |
 | `POST /api/reproduce` | Takes `{"repo_url", "commit", "issue"}`, returns the report as JSON, plus the last test run's `stdout` and `stderr` |
 | `GET /health` | Returns `{"status": "ok"}` |
 
 ```bash
 curl http://localhost:8000/api/reproduce \
   -H "Content-Type: application/json" \
-  -H "X-Access-Token: $ACCESS_TOKEN" \
+  -H "X-Access-Token: $APP_ACCESS_TOKEN" \
   -d '{"repo_url": "https://github.com/owner/repo", "commit": null, "issue": "..."}'
 ```
 
 `repo_url` must start with `https://`, and `issue` is always treated as text, never as a file path.
 
 **Before you expose it**
-- **Set `ACCESS_TOKEN` on any public deployment.** `POST /api/reproduce` then requires it in the `X-Access-Token` header, and the page has a field for it. Without it, anyone who can reach the service can spend your LLM and E2B credits. `/health` and the page itself stay open. Generate a long ASCII token with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. For local use, pass `--host 127.0.0.1`.
+- **Set `APP_ACCESS_TOKEN` on any public deployment** (`ACCESS_TOKEN` also works if it is unset). `POST /api/reproduce` then requires it in the `X-Access-Token` header, and the page has a field for it. Without it, anyone who can reach the service can spend your LLM and E2B credits. `/health` and the page itself stay open. Generate a long ASCII token with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. For local use, pass `--host 127.0.0.1`.
 - **With the `docker` backend,** installing a repository's dependencies runs its code on your machine during `docker build`, **with network access**. Don't expose that setup publicly. The `e2b` backend installs inside E2B instead. With `docker`, also run the server as a non-root user.
 - **One run at a time**, with others refused with HTTP 429. Use a single worker process, because the limit is per process.
 - **Requests stay open for the whole run**, which can take minutes. Raise any proxy timeout to match.
 - **Disk use grows** with checkouts in `~/.bug-reproducer/workspaces` (and `repro-repo` images with Docker).
 
 ### Deploy with Docker (e.g. Render)
-The root [`Dockerfile`](./Dockerfile) serves the web app on `$PORT` (default 7860) with `SANDBOX_BACKEND=e2b`, so the host needs no Docker daemon for running tests.
+The root [`Dockerfile`](./Dockerfile) serves the web app on `$PORT` (default 7860) with `MODE=CLAUDE` and `SANDBOX_BACKEND=e2b`, so the host needs no Docker daemon for running tests.
 
 1. Create a web service from this repository using the Docker runtime.
-2. Set the environment variables `E2B_API_KEY`, `LLM_API_KEY`, `LLM_BASE_URL`, `LLM_MODEL` and `ACCESS_TOKEN`. A local Ollama URL will not work from the cloud.
+2. Set `E2B_API_KEY`, `APP_ACCESS_TOKEN` and `CLAUDE_API_KEY`. To use Groq instead, set `MODE=GROQ` and `GROQ_API_KEY`. A local Ollama URL will not work from the cloud.
 3. Set the health check path to `/health`.
 
 ### 5. Run Test Suite
