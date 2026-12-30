@@ -13,8 +13,8 @@ from pathlib import Path
 
 from src.agent.graph import MAX_RUN_SECONDS, GraphState, ReproAgent
 from src.agent.llm import LLM, create_llm
-from src.sandbox.runner import DockerSandbox
-from src.sandbox.workspace import Workspace, WorkspaceError, prepare_workspace
+from src.sandbox.factory import get_sandbox, sandbox_backend
+from src.sandbox.workspace import Workspace, WorkspaceError, checkout, prepare_workspace
 from src.schemas import ReportStatus, ReproReport
 
 EXIT_CODES = {ReportStatus.REPRODUCED: 0, ReportStatus.NOT_REPRODUCED: 1, ReportStatus.ERROR: 2}
@@ -77,6 +77,40 @@ def write_report(out: Path, report: ReproReport, state: GraphState | None) -> No
     (out / "report.md").write_text(render_markdown(report, state), encoding="utf-8")
 
 
+def run_pipeline(
+    repo: str,
+    commit: str | None,
+    issue: str,
+    llm: LLM | None = None,
+    max_seconds: float = MAX_RUN_SECONDS,
+) -> tuple[ReproReport, GraphState | None]:
+    """Workspace, then agent loop. `issue` is the text itself and is never read as a path."""
+    started = time.monotonic()
+    try:
+        if sandbox_backend() == "e2b":
+            # Dependencies are installed in the cloud sandbox, so no Docker image is built.
+            path, short_sha = checkout(repo, commit)
+            workspace = Workspace(path=path, short_sha=short_sha, image="e2b")
+        else:
+            workspace = prepare_workspace(repo, commit)
+        agent = ReproAgent(
+            llm or create_llm(),
+            get_sandbox(image=workspace.image),
+            workspace.path,
+            max_seconds=max_seconds,
+        )
+        state = agent.run(repo, workspace.short_sha, issue)
+    except WorkspaceError as exc:
+        report = ReproReport(
+            status=ReportStatus.ERROR,
+            iterations_used=0,
+            total_duration_sec=round(time.monotonic() - started, 2),
+            summary=str(exc),
+        )
+        return report, None
+    return build_report(state, workspace, time.monotonic() - started), state
+
+
 def main(argv: list[str] | None = None, llm: LLM | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m src.main", description="Reproduce a bug.")
     parser.add_argument("--repo", required=True, help="git URL or local directory")
@@ -93,26 +127,10 @@ def main(argv: list[str] | None = None, llm: LLM | None = None) -> int:
     logging.basicConfig(format="%(message)s", level=logging.WARNING)
     logging.getLogger("src").setLevel(logging.INFO)
 
-    started = time.monotonic()
-    state = None
-    try:
-        print("Preparing workspace and image...", file=sys.stderr)
-        workspace = prepare_workspace(args.repo, args.commit)
-        agent = ReproAgent(
-            llm or create_llm(),
-            DockerSandbox(image=workspace.image),
-            workspace.path,
-            max_seconds=args.max_seconds,
-        )
-        state = agent.run(args.repo, workspace.short_sha, load_issue(args.issue))
-        report = build_report(state, workspace, time.monotonic() - started)
-    except WorkspaceError as exc:
-        report = ReproReport(
-            status=ReportStatus.ERROR,
-            iterations_used=0,
-            total_duration_sec=round(time.monotonic() - started, 2),
-            summary=str(exc),
-        )
+    print("Preparing workspace...", file=sys.stderr)
+    report, state = run_pipeline(
+        args.repo, args.commit, load_issue(args.issue), llm, args.max_seconds
+    )
 
     write_report(args.out, report, state)
     print(f"{report.status.value}: {report.summary}")

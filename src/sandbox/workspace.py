@@ -116,8 +116,8 @@ def _is_installable(repo: Path) -> bool:
     return bool({"project", "build-system"} & config.keys() or "poetry" in config.get("tool", {}))
 
 
-def dockerfile_for(repo: Path) -> str | None:
-    """The Dockerfile for this repo's image, or None if it declares no dependencies."""
+def install_command(repo: Path) -> str | None:
+    """The shell command that installs this repo's dependencies, or None if it has none."""
     requirements = (repo / "requirements.txt").is_file()
     pip = "pip install --no-cache-dir"
     if _is_installable(repo):
@@ -128,6 +128,14 @@ def dockerfile_for(repo: Path) -> str | None:
     elif requirements:
         command = f"{pip} -r requirements.txt"
     else:
+        return None
+    return command
+
+
+def dockerfile_for(repo: Path) -> str | None:
+    """The Dockerfile for this repo's image, or None if it declares no dependencies."""
+    command = install_command(repo)
+    if command is None:
         return None
     return (
         f"FROM {IMAGE_TAG}\n"
@@ -146,7 +154,7 @@ def _inputs_hash(repo: Path, dockerfile: str) -> str:
     return digest.hexdigest()
 
 
-def _keep(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
+def keep_file(member: tarfile.TarInfo) -> tarfile.TarInfo | None:
     parts = Path(member.name).parts[1:]  # drop the leading "repo"
     if not parts:
         return member
@@ -177,7 +185,7 @@ def build_image(sandbox: DockerSandbox, repo: Path, short_sha: str) -> str:
                 info = tarfile.TarInfo("Dockerfile")
                 info.size = len(dockerfile.encode())
                 archive.addfile(info, io.BytesIO(dockerfile.encode()))
-                archive.add(repo, arcname="repo", filter=_keep)
+                archive.add(repo, arcname="repo", filter=keep_file)
             context.seek(0)
             sandbox.build(
                 fileobj=context,
