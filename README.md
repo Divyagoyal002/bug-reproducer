@@ -1,6 +1,28 @@
 # Autonomous Bug Reproducer Agent
 
-An autonomous, sandboxed AI engineering agent that accepts a Python repository and a bug report/issue description, explores the codebase using read-only tools, drafts a minimal failing `pytest` test case, executes it inside an isolated Docker container, and verifies that the captured traceback matches the reported bug.
+> ## Groq + E2B Free Cloud Edition (`MODE=GROQ`)
+> This is the `groq-cloud` branch. It is preconfigured to run `openai/gpt-oss-120b` on [Groq Cloud](https://console.groq.com) and tests in [E2B](https://e2b.dev) sandboxes, so you need no GPU, local model or Docker daemon. You only need two keys. Both services have a free tier with usage limits ([Groq rate limits](https://console.groq.com/docs/rate-limits)).
+>
+> **1. Get your keys**
+> - Groq: sign in at <https://console.groq.com>, open **API Keys** and create a key. This is `GROQ_API_KEY`.
+> - E2B: sign up at <https://e2b.dev> and copy your API key. This is `E2B_API_KEY`.
+>
+> **2. Deploy on Render**
+> 1. Create a new **Web Service** from this repository, select the **`groq-cloud`** branch and the **Docker** runtime.
+> 2. Add these environment variables:
+>    - `GROQ_API_KEY`
+>    - `E2B_API_KEY`
+>    - `APP_ACCESS_TOKEN`, a long random string. Without it, anyone with the URL can spend your Groq and E2B quota. Generate one with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
+> 3. Set the health check path to `/health` and deploy.
+> 4. Open the service URL and enter your `APP_ACCESS_TOKEN` in the page's token field.
+>
+> The [`Dockerfile`](./Dockerfile) already sets `MODE=GROQ` and `SANDBOX_BACKEND=e2b`.
+>
+> **To run locally instead:** follow the [Quickstart](#quickstart), then set `GROQ_API_KEY` and `E2B_API_KEY` in `.env`.
+>
+> Issue text and the code the agent reads are sent to Groq, and the repository's files are uploaded to E2B.
+
+An autonomous, sandboxed AI engineering agent that accepts a Python repository and a bug report/issue description, explores the codebase using read-only tools, drafts a minimal failing `pytest` test case, executes it inside an isolated sandbox (E2B by default on this branch, or Docker), and verifies that the captured traceback matches the reported bug.
 
 ## Architecture & Workflow
 
@@ -30,7 +52,7 @@ An autonomous, sandboxed AI engineering agent that accepts a Python repository a
 ### 1. Prerequisites
 - Python 3.11+
 - Docker (or lightweight [Colima](https://github.com) on macOS: `colima start --cpu 2 --memory 1.5`), or an E2B API key in place of Docker
-- [Ollama](https://ollama.com) (or an Anthropic Claude account, or any OpenAI-compatible LLM server)
+- A [Groq](https://console.groq.com) API key (or [Ollama](https://ollama.com), an Anthropic Claude account, or any OpenAI-compatible LLM server)
 
 ```bash
 python -m venv venv
@@ -44,8 +66,8 @@ One `.env` file holds all three provider blocks, and `MODE` (not case-sensitive)
 
 | `MODE` | Model served by | Settings (default) | Tests run in |
 | --- | --- | --- | --- |
-| `CLAUDE` (default) | Anthropic | `CLAUDE_BASE_URL`, `CLAUDE_API_KEY`, `CLAUDE_MODEL` (`claude-haiku-4-5`) | E2B |
-| `GROQ` | Groq | `GROQ_BASE_URL`, `GROQ_API_KEY`, `GROQ_MODEL` (`openai/gpt-oss-120b`) | E2B |
+| `GROQ` (default) | Groq | `GROQ_BASE_URL`, `GROQ_API_KEY`, `GROQ_MODEL` (`openai/gpt-oss-120b`) | E2B |
+| `CLAUDE` | Anthropic | `CLAUDE_BASE_URL`, `CLAUDE_API_KEY`, `CLAUDE_MODEL` (`claude-haiku-4-5`) | E2B |
 | `LOCAL_LLM` | Ollama | `OLLAMA_BASE_URL`, `OLLAMA_API_KEY` (`ollama`), `OLLAMA_MODEL` (`qwen2.5-coder:7b`) | Docker |
 
 With `CLAUDE` or `GROQ`, issue text and the code the agent reads are sent to that provider.
@@ -60,7 +82,7 @@ With `CLAUDE` or `GROQ`, issue text and the code the agent reads are sent to tha
 
 **Other OpenAI-compatible servers** (OpenAI, vLLM and similar): use `MODE=LOCAL_LLM` with `LLM_BASE_URL` set to the server's `/v1` URL, plus `LLM_MODEL` and `LLM_API_KEY`. Set `SANDBOX_BACKEND` too if you don't have Docker.
 
-**Where tests run:** `MODE` sets the default in the table above. `SANDBOX_BACKEND` overrides it.
+**Where tests run:** `MODE` sets the default in the table above. `SANDBOX_BACKEND` overrides it, and `.env.example` on this branch sets it to `e2b`, so change it to `docker` if you switch to `LOCAL_LLM` and want local runs.
 
 | `SANDBOX_BACKEND` | Tests run in | Needs |
 | --- | --- | --- |
@@ -121,10 +143,10 @@ A failed run is logged at `ERROR`, and an unexpected exception includes its trac
 - **Disk use grows** with checkouts in `~/.bug-reproducer/workspaces` (and `repro-repo` images with Docker).
 
 ### Deploy with Docker (e.g. Render)
-The root [`Dockerfile`](./Dockerfile) serves the web app on `$PORT` (default 7860) with `MODE=CLAUDE` and `SANDBOX_BACKEND=e2b`, so the host needs no Docker daemon for running tests.
+The root [`Dockerfile`](./Dockerfile) serves the web app on `$PORT` (default 7860) with `MODE=GROQ` and `SANDBOX_BACKEND=e2b`, so the host needs no Docker daemon for running tests.
 
 1. Create a web service from this repository using the Docker runtime.
-2. Set `E2B_API_KEY`, `APP_ACCESS_TOKEN` and `CLAUDE_API_KEY`. To use Groq instead, set `MODE=GROQ` and `GROQ_API_KEY`. A local Ollama URL will not work from the cloud.
+2. Set `E2B_API_KEY`, `APP_ACCESS_TOKEN` and `GROQ_API_KEY`. To use Claude instead, set `MODE=CLAUDE` and `CLAUDE_API_KEY`. A local Ollama URL will not work from the cloud.
 3. Set the health check path to `/health`.
 
 ### 5. Run Test Suite

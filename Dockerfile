@@ -15,7 +15,7 @@ COPY src ./src
 RUN pip install --no-cache-dir .
 
 # MODE picks the LLM provider; override it in the host's environment variables.
-ENV MODE=CLAUDE
+ENV MODE=GROQ
 # There is no Docker daemon inside the container.
 ENV SANDBOX_BACKEND=e2b
 USER user
