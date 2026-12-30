@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 from src import main, service, web
 from src.sandbox.workspace import Workspace, WorkspaceError
-from src.schemas import AgentStatus
+from src.schemas import AgentStatus, ReproReport
 
 client = TestClient(web.app)
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,7 +61,7 @@ def test_index_serves_the_form():
 
     assert response.headers["content-type"].startswith("text/html")
     ids = ("repo_url", "commit", "issue", "status", "repro_test_code", "matched_traceback")
-    for element in (*(f'id="{name}"' for name in ids), "Reproduce Bug"):
+    for element in (*(f'id="{name}"' for name in ids), "Run Reproduction (⌘+Enter)"):
         assert element in response.text
 
 
@@ -183,25 +183,78 @@ def test_health_and_the_page_need_no_token(monkeypatch):
     assert 'id="token" type="password"' in client.get("/").text
 
 
-def test_page_has_the_header_drawer_and_playground_actions():
+@pytest.mark.parametrize("view", ["playground", "history", "api", "architecture"])
+def test_page_has_all_four_views(view):
+    page = client.get("/").text
+
+    assert f'data-view="{view}"' in page
+    assert f'href="#{view}" data-nav="{view}"' in page
+
+
+def test_page_has_the_workbench_actions():
     page = client.get("/").text
 
     for text in (
-        "Autonomous Bug Reproducer",
-        "Playground + Webhook API",
-        'id="about-open"',
-        'id="drawer"',
-        "Why This Exists (Zero-Touch Triage)",
-        "System Architecture &amp; Guardrails",
-        "Copy-Paste Integration Snippets",
-        "Sample: Real Bug (markupsafe 2.1.1)",
-        "Sample: Negative Check (markupsafe 2.0.1)",
+        "markupsafe 2.1.1 — Real Bug",
+        "markupsafe 2.0.1 — Negative Check",
         "Copy Test",
+        "Copy JSON",
         "Download report.md",
+        "Load back into Playground",
+        "Clear History",
         "sessionStorage",
+        "localStorage",
     ):
         assert text in page
-    assert not re.search(r"__(CURL|WORKFLOW|SAMPLES)__", page)
+    assert not re.search(r"__(MAX_ATTEMPTS|WORKFLOW|SAMPLES)__", page)
+
+
+@pytest.mark.parametrize("token", ["", "s3cret-access-token"])
+def test_config_reports_settings_and_never_secrets(monkeypatch, token):
+    secrets = {"LLM_API_KEY": "sk-llm-secret", "E2B_API_KEY": "e2b-secret"}
+    for name, value in secrets.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("LLM_MODEL", "claude-haiku-4-5")
+    monkeypatch.setenv("SANDBOX_BACKEND", "e2b")
+    monkeypatch.setenv("ACCESS_TOKEN", token)
+
+    response = client.get("/api/config")
+
+    assert response.status_code == 200  # needs no token
+    assert response.json() == {
+        "model": "claude-haiku-4-5",
+        "sandbox_backend": "e2b",
+        "auth_required": bool(token),
+    }
+    for secret in (*secrets.values(), *([token] if token else [])):
+        assert secret not in response.text
+
+
+def test_config_defaults_and_a_bad_backend(monkeypatch):
+    monkeypatch.delenv("LLM_MODEL", raising=False)
+    assert client.get("/api/config").json() == {
+        "model": "qwen2.5-coder:7b",
+        "sandbox_backend": "docker",
+        "auth_required": False,
+    }
+
+    monkeypatch.setenv("SANDBOX_BACKEND", "nonsense")
+    assert client.get("/api/config").json()["sandbox_backend"] == "invalid"
+
+
+def test_reproduce_returns_the_last_run_output_without_the_home_path(monkeypatch):
+    home = str(main.Path.home())
+    last = SimpleNamespace(stdout=f"rootdir: {home}/repo", stderr=f"{home}/x failed")
+    report = ReproReport(
+        status="NOT_REPRODUCED", iterations_used=1, total_duration_sec=1, summary="no"
+    )
+    state = SimpleNamespace(last_execution=last)
+    monkeypatch.setattr(service, "run_pipeline", lambda *args: (report, state))
+
+    body = client.post("/api/reproduce", json=REQUEST).json()
+
+    assert body["stdout"] == "rootdir: ~/repo"
+    assert body["stderr"] == "~/x failed"
 
 
 @pytest.mark.parametrize("name", ["real", "negative"])

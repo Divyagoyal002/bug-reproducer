@@ -95,8 +95,9 @@ Open <http://localhost:8000> for the playground. It reads the same `.env` as the
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /` | Playground with sample bugs, the verification report and an **About & Integration** panel holding cURL and GitHub Actions snippets |
-| `POST /api/reproduce` | Takes `{"repo_url", "commit", "issue"}`, returns the report as JSON |
+| `GET /` | Web workbench with four pages: Playground, Run History (kept in your browser), API & Webhooks (cURL, Python and GitHub Actions snippets) and Architecture |
+| `GET /api/config` | Returns `model`, `sandbox_backend` and `auth_required`. No token needed and no secrets |
+| `POST /api/reproduce` | Takes `{"repo_url", "commit", "issue"}`, returns the report as JSON, plus the last test run's `stdout` and `stderr` |
 | `GET /health` | Returns `{"status": "ok"}` |
 
 ```bash

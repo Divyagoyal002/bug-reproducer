@@ -34,13 +34,25 @@ class ReproduceRequest(BaseModel):
     issue: str = Field(min_length=1, max_length=20_000)
 
 
-def run_request(request: ReproduceRequest) -> ReproReport:
+class RunResponse(ReproReport):
+    """The report plus the output of the last test run, for the web workbench."""
+
+    stdout: str | None = None
+    stderr: str | None = None
+
+
+def run_request(request: ReproduceRequest) -> RunResponse:
     if not _running.acquire(blocking=False):
         raise Busy("Another reproduction is running. Try again when it finishes.")
     try:
-        report, _ = run_pipeline(request.repo_url, request.commit or None, request.issue)
+        report, state = run_pipeline(request.repo_url, request.commit or None, request.issue)
     finally:
         _running.release()
-    # The summary can name server paths; do not reveal the account's home directory.
-    report.summary = report.summary.replace(str(Path.home()), "~")
-    return report
+    # Summary and logs can name server paths; do not reveal the account's home directory.
+    home = str(Path.home())
+    report.summary = report.summary.replace(home, "~")
+    response = RunResponse(**report.model_dump())
+    if state and (last := state.last_execution):
+        response.stdout = last.stdout.replace(home, "~")
+        response.stderr = last.stderr.replace(home, "~")
+    return response

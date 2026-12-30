@@ -4,17 +4,31 @@ Set ACCESS_TOKEN before exposing it: without it, anyone can start a run.
 """
 
 import hmac
-import html
 import json
 import os
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
+from pydantic import BaseModel
 
-from src.schemas import ReproReport
-from src.service import Busy, ReproduceRequest, run_request
+from src.agent.llm import DEFAULT_MODEL
+from src.sandbox.factory import sandbox_backend
+from src.schemas import MAX_ITERATIONS
+from src.service import Busy, ReproduceRequest, RunResponse, run_request
 
 app = FastAPI(title="Bug Reproducer")
+
+
+class AppConfig(BaseModel):
+    """What the page may show about the server. It is public, so never add secrets here."""
+
+    model: str
+    sandbox_backend: str
+    auth_required: bool
+
+
+def _access_token() -> str:
+    return os.environ.get("ACCESS_TOKEN", "").strip()
 
 
 @app.get("/health")
@@ -22,9 +36,22 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.get("/api/config")
+def config() -> AppConfig:
+    try:
+        backend = sandbox_backend()
+    except ValueError:
+        backend = "invalid"
+    return AppConfig(
+        model=os.environ.get("LLM_MODEL") or DEFAULT_MODEL,
+        sandbox_backend=backend,
+        auth_required=bool(_access_token()),
+    )
+
+
 def require_token(x_access_token: str = Header(default="")) -> None:
     """No-op unless ACCESS_TOKEN is set. A dependency, so it runs before body validation."""
-    expected = os.environ.get("ACCESS_TOKEN", "").strip()
+    expected = _access_token()
     # Compare bytes: compare_digest rejects non-ASCII strings. Headers arrive latin-1 decoded.
     if expected and not hmac.compare_digest(x_access_token.encode("latin-1"), expected.encode()):
         raise HTTPException(status_code=401, detail="Invalid or missing access token")
@@ -32,7 +59,7 @@ def require_token(x_access_token: str = Header(default="")) -> None:
 
 # A plain `def`, so FastAPI runs it in a thread and /health stays responsive.
 @app.post("/api/reproduce", dependencies=[Depends(require_token)])
-def reproduce(request: ReproduceRequest) -> ReproReport:
+def reproduce(request: ReproduceRequest) -> RunResponse:
     try:
         return run_request(request)
     except Busy as exc:
@@ -74,23 +101,11 @@ Actual: the multi-line tag or comment is still in the output.
     },
 }
 
-# __ORIGIN__ is replaced in the browser with the address the page was loaded from.
-CURL_SNIPPET = """\
-curl -sS -X POST "__ORIGIN__/api/reproduce" \\
-  -H "Content-Type: application/json" \\
-  -H "X-Access-Token: $ACCESS_TOKEN" \\
-  --data-binary @- <<'JSON'
-{
-  "repo_url": "https://github.com/pallets/markupsafe",
-  "commit": "2.1.1",
-  "issue": "Markup.striptags() breaks when a quoted attribute value contains '>'."
-}
-JSON
-"""
-
+# The browser replaces __ORIGIN__ with the page's address, and the __TARGET__ line with
+# the Playground's repository and commit (or nothing).
 # Issue text is written by strangers. It reaches the script only through environment
 # variables: a ${{ ... }} expression inside `run` would be executed as shell code.
-WORKFLOW_SNIPPET = r"""# .github/workflows/repro.yml
+WORKFLOW_SNIPPET = r"""# .github/workflows/bug-repro.yml
 name: Reproduce bug reports
 
 on:
@@ -115,9 +130,11 @@ jobs:
           ISSUE_TITLE: ${{ github.event.issue.title }}
           ISSUE_BODY: ${{ github.event.issue.body }}
           ISSUE_NUMBER: ${{ github.event.issue.number }}
+          # __TARGET__
         run: |
-          jq -n --arg repo "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
-            --arg commit "$GITHUB_SHA" --arg title "$ISSUE_TITLE" --arg body "$ISSUE_BODY" \
+          jq -n --arg repo "${TARGET_REPO:-$GITHUB_SERVER_URL/$GITHUB_REPOSITORY}" \
+            --arg commit "${TARGET_COMMIT-$GITHUB_SHA}" \
+            --arg title "$ISSUE_TITLE" --arg body "$ISSUE_BODY" \
             '{repo_url: $repo, commit: $commit, issue: ($title + "\n" + $body)[0:20000]}' |
           curl --fail-with-body -sS --retry 3 --retry-delay 60 --max-time 900 \
             -X POST "$REPRO_URL/api/reproduce" \
@@ -137,277 +154,649 @@ _TEMPLATE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
 <title>Autonomous Bug Reproducer</title>
 <style>
   :root {
-    color-scheme: light dark;
-    --bg: #f5f6f8; --panel: #fff; --text: #1a1d23; --muted: #646b78; --line: #dde0e6;
-    --code: #f0f2f5; --accent: #4f46e5; --green: #15803d; --amber: #b45309; --red: #c02626;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --bg: #0f1115; --panel: #171a21; --text: #e6e8ec; --muted: #9aa1ae; --line: #2a2f3a;
-      --code: #0d0f13; --accent: #818cf8; --green: #4ade80; --amber: #fbbf24; --red: #f87171;
-    }
+    color-scheme: dark;
+    --bg: #0b0f17; --panel: #111827; --line: #1f2937; --line-hi: #374151; --code: #080b11;
+    --text: #e5e7eb; --muted: #94a3b8; --accent: #6366f1; --accent-text: #a5b4fc;
+    --emerald: #34d399; --amber: #fbbf24; --rose: #fb7185; --sky: #7dd3fc;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
   [hidden] { display: none !important; }
   body { margin: 0; background: var(--bg); color: var(--text);
-         font: 15px/1.5 system-ui, -apple-system, sans-serif; }
-  header { display: flex; flex-wrap: wrap; gap: .75rem; align-items: center;
-           padding: .8rem 1.25rem; background: var(--panel);
-           border-bottom: 1px solid var(--line); }
-  h1 { margin: 0; font-size: 1.1rem; }
-  h2 { margin: 0 0 .5rem; font-size: 1rem; }
-  h3 { margin: 0; font-size: .85rem; }
-  .badge { padding: .1rem .6rem; border: 1px solid var(--accent); border-radius: 99px;
-           color: var(--accent); font-size: .75rem; font-weight: 600; }
-  header button { margin-left: auto; }
-  button { padding: .45rem .85rem; border: 1px solid var(--line); border-radius: 8px;
-           background: var(--panel); color: var(--text); font: inherit; cursor: pointer; }
+         font: 14px/1.55 system-ui, -apple-system, sans-serif; }
+  h1 { margin: 0; font-size: 1.25rem; }
+  h2 { margin: 0 0 .75rem; font-size: .95rem; }
+  h3 { margin: 0; font-size: .8rem; color: var(--muted); text-transform: uppercase;
+       letter-spacing: .05em; }
+  a { color: var(--accent-text); }
+  code { font-family: var(--mono); font-size: .9em; }
+
+  .shell { display: grid; grid-template-columns: 212px minmax(0, 1fr); min-height: 100vh; }
+  .rail { position: sticky; top: 0; height: 100vh; display: flex; flex-direction: column;
+          gap: .25rem; padding: 1rem .75rem; background: var(--panel);
+          border-right: 1px solid var(--line); }
+  .brand { padding: 0 .5rem 1rem; }
+  .brand strong { display: block; font-size: .95rem; line-height: 1.3; }
+  .brand span { color: var(--muted); font-size: .72rem; }
+  .rail a { padding: .5rem .65rem; border-radius: 8px; color: var(--muted);
+            text-decoration: none; white-space: nowrap; }
+  .rail a:hover { color: var(--text); background: var(--line); }
+  .rail a[aria-current="page"] { color: var(--text); background: var(--line);
+                                 box-shadow: inset 2px 0 0 var(--accent); }
+  .rail a.busy::after { content: " \25CF"; color: var(--amber); }
+  main { min-width: 0; padding: 1.25rem; }
+  .view { max-width: 1500px; margin: 0 auto; }
+  .view-head { margin-bottom: 1rem; }
+  .view-head p { margin: .2rem 0 0; color: var(--muted); }
+  .panel { min-width: 0; padding: 1rem; background: var(--panel); border: 1px solid var(--line);
+           border-radius: 12px; }
+  .panel + .panel { margin-top: 1rem; }
+
+  button { padding: .45rem .8rem; border: 1px solid var(--line-hi); border-radius: 8px;
+           background: transparent; color: var(--text); font: inherit; cursor: pointer; }
   button:hover:not(:disabled) { border-color: var(--accent); }
-  button:disabled { cursor: not-allowed; opacity: .55; }
-  button.primary { width: 100%; margin-top: 1rem; border-color: #4f46e5; background: #4f46e5;
-                   color: #fff; font-weight: 600; }
-  button.small { padding: .15rem .6rem; font-size: .8rem; }
-  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  main { display: grid; gap: 1rem; max-width: 1200px; margin: 0 auto; padding: 1rem;
-         align-items: start; }
-  @media (min-width: 860px) { main { grid-template-columns: 5fr 7fr; } }
-  .card { min-width: 0; padding: 1.1rem; background: var(--panel); border: 1px solid var(--line);
-          border-radius: 12px; }
-  .presets { display: flex; flex-wrap: wrap; gap: .5rem; }
-  .presets button { font-size: .82rem; }
-  label { display: block; margin: .9rem 0 .25rem; font-weight: 600; font-size: .85rem; }
+  button:disabled { cursor: not-allowed; opacity: .5; }
+  button.primary { width: 100%; margin-top: 1rem; border-color: var(--accent);
+                   background: var(--accent); color: #fff; font-weight: 600; }
+  button.small { padding: .15rem .6rem; font-size: .78rem; }
+  button.danger:hover:not(:disabled) { border-color: var(--rose); color: var(--rose); }
+  :focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
+  label { display: block; margin: .8rem 0 .25rem; font-weight: 600; font-size: .8rem; }
   input, textarea { width: 100%; padding: .5rem .65rem; border: 1px solid var(--line);
-                    border-radius: 8px; background: var(--bg); color: var(--text); font: inherit; }
-  textarea { resize: vertical; font: 13px/1.5 ui-monospace, Menlo, monospace; }
-  pre { margin: .35rem 0 0; padding: .75rem; overflow: auto; max-height: 26rem;
+                    border-radius: 8px; background: var(--code); color: var(--text);
+                    font: 13px/1.5 var(--mono); }
+  input:focus, textarea:focus { border-color: var(--accent); }
+  textarea { resize: vertical; }
+  pre { margin: .4rem 0 0; padding: .8rem; overflow: auto; max-height: 28rem;
         background: var(--code); border: 1px solid var(--line); border-radius: 8px;
-        font: 12.5px/1.5 ui-monospace, Menlo, monospace; }
+        font: 12.5px/1.6 var(--mono); }
   .muted { color: var(--muted); }
-  .note { margin: .5rem 0 0; color: var(--muted); font-size: .8rem; }
+  .note { margin: .5rem 0 0; color: var(--muted); font-size: .78rem; }
   .row { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center;
-         justify-content: space-between; margin-top: 1rem; }
-  .timer { font: 600 2rem/1.2 ui-monospace, Menlo, monospace; }
+         justify-content: space-between; margin-top: .9rem; }
+  .pills { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+  .pill, .badge { display: inline-block; padding: .1rem .6rem; border: 1px solid var(--line-hi);
+                  border-radius: 99px; font-size: .75rem; color: var(--muted);
+                  overflow-wrap: anywhere; }
+  .badge { border-color: currentColor; font-weight: 700; white-space: nowrap; }
+  .REPRODUCED, .good { color: var(--emerald); }
+  .NOT_REPRODUCED, .warn { color: var(--amber); }
+  .ERROR { color: var(--rose); }
+
+  .workbench { display: grid; gap: 1rem; align-items: start;
+               grid-template-columns: minmax(0, 1fr) 232px minmax(0, 1.25fr); }
+  .workbench .panel + .panel { margin-top: 0; }
+  .presets { display: flex; flex-wrap: wrap; gap: .4rem; }
+  .presets button { font-size: .78rem; }
+  dl { margin: 0; }
+  aside > label:first-child { margin-top: 0; }
+  dt { margin-top: .7rem; color: var(--muted); font-size: .75rem; }
+  dd { margin: .2rem 0 0; }
+  .timer { font: 600 2rem/1.2 var(--mono); }
   ol.steps { margin: .75rem 0 0; padding: 0; list-style: none; }
   ol.steps li { padding: .3rem 0; color: var(--muted); }
   ol.steps li::before { content: "\25CB"; display: inline-block; width: 1.5rem; }
   ol.steps li.active { color: var(--text); font-weight: 600; }
-  ol.steps li.active::before { content: "\25CF"; color: var(--accent);
+  ol.steps li.active::before { content: "\25CF"; color: var(--accent-text);
                                animation: pulse 1s infinite alternate; }
-  ol.steps li.done::before { content: "\2713"; color: var(--green); }
+  ol.steps li.done::before { content: "\2713"; color: var(--emerald); }
   @keyframes pulse { to { opacity: .25; } }
-  .status { padding: .25rem .75rem; border: 1px solid currentColor; border-radius: 99px;
-            font-weight: 700; font-size: .85rem; }
-  .REPRODUCED { color: var(--green); }
-  .NOT_REPRODUCED { color: var(--amber); }
-  .ERROR { color: var(--red); }
-  .pill { padding: .2rem .65rem; border: 1px solid var(--line); border-radius: 99px;
-          color: var(--muted); font-size: .8rem; }
-  .pills { display: flex; flex-wrap: wrap; gap: .4rem; align-items: center; }
+  .tabs { display: flex; flex-wrap: wrap; gap: .25rem; border-bottom: 1px solid var(--line); }
+  .tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0;
+                 color: var(--muted); }
+  .tabs button[aria-selected="true"] { color: var(--text); border-bottom-color: var(--accent); }
   #summary { white-space: pre-wrap; overflow-wrap: anywhere; }
-  #error { color: var(--red); overflow-wrap: anywhere; }
-  .backdrop { position: fixed; inset: 0; background: #0007; z-index: 1; }
-  aside { position: fixed; z-index: 2; top: 0; right: 0; bottom: 0; width: min(600px, 100%);
-          overflow-y: auto; padding: 0 1.25rem 2rem; background: var(--panel);
-          border-left: 1px solid var(--line); transform: translateX(100%); visibility: hidden;
-          transition: transform .2s ease, visibility .2s; }
-  aside.open { transform: none; visibility: visible; }
-  @media (prefers-reduced-motion: reduce) { aside, li { transition: none; animation: none; } }
+  #error { color: var(--rose); overflow-wrap: anywhere; }
+  .tok-comment { color: #64748b; font-style: italic; }
+  .tok-string { color: var(--emerald); }
+  .tok-keyword { color: #c4b5fd; }
+  .tok-name { color: var(--sky); }
+  .tok-number, .tok-decorator { color: var(--amber); }
+
+  .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 1rem;
+           margin-bottom: 1rem; }
+  .stats .panel { margin: 0; }
+  .stats strong { display: block; font: 600 1.6rem/1.3 var(--mono); }
+  .scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+  th, td { padding: .55rem .6rem; border-bottom: 1px solid var(--line); text-align: left;
+           vertical-align: top; }
+  th { color: var(--muted); font-size: .75rem; font-weight: 600; text-transform: uppercase; }
+  #history-body tr { cursor: pointer; }
+  #history-body tr:hover { background: var(--line); }
+  td.repo { font-family: var(--mono); overflow-wrap: anywhere; min-width: 14rem; }
+  td button { border: 0; padding: 0; text-align: left; }
+
+  .backdrop { position: fixed; inset: 0; background: #000a; z-index: 2; }
+  .drawer { position: fixed; z-index: 3; top: 0; right: 0; bottom: 0; width: min(640px, 100%);
+            overflow-y: auto; padding: 0 1.25rem 2rem; background: var(--panel);
+            border-left: 1px solid var(--line); transform: translateX(100%);
+            visibility: hidden; transition: transform .2s ease, visibility .2s; }
+  .drawer.open { transform: none; visibility: visible; }
   .drawer-head { position: sticky; top: 0; display: flex; justify-content: space-between;
-                 align-items: center; padding: .8rem 0; background: var(--panel); }
-  aside section { padding: 1rem 0; border-top: 1px solid var(--line); }
-  aside ul { margin: .5rem 0; padding-left: 1.2rem; }
-  .flow { display: flex; flex-direction: column; align-items: stretch; gap: .1rem;
-          margin: 0; padding: 0; list-style: none; text-align: center; }
-  .flow li { padding: .4rem; border: 1px solid var(--line); border-radius: 8px;
-             background: var(--code); font-size: .85rem; }
-  .flow li + li { margin-top: 1.1rem; position: relative; }
-  .flow li + li::before { content: "\2193"; position: absolute; top: -1.35rem; left: 50%;
-                          color: var(--muted); }
-  code { font-family: ui-monospace, Menlo, monospace; font-size: .9em; }
+                 align-items: center; padding: .9rem 0; background: var(--panel); }
+  .drawer-head h2 { margin: 0; }
+
+  .flow { display: flex; margin: 0; padding: 0; list-style: none; text-align: center; }
+  .flow li { flex: 1; position: relative; padding: .7rem .5rem; background: var(--code);
+             border: 1px solid var(--line-hi); border-radius: 10px; font-size: .82rem; }
+  .flow li + li { margin-left: 1.6rem; }
+  .flow li + li::before { content: "\2192"; position: absolute; left: -1.25rem; top: 50%;
+                          transform: translateY(-50%); color: var(--accent-text); }
+  .cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem;
+           margin: 1rem 0; }
+  .cards .panel { margin: 0; }
+  .cards p { margin: 0; color: var(--muted); }
+
+  @media (prefers-reduced-motion: reduce) {
+    .drawer, ol.steps li.active::before { transition: none; animation: none; }
+  }
+  @media (max-width: 1240px) {
+    .workbench { grid-template-columns: minmax(0, 1fr) 240px; }
+    .inspector { grid-column: 1 / -1; }
+    .flow { flex-direction: column; }
+    .flow li + li { margin: 1.5rem 0 0; }
+    .flow li + li::before { content: "\2193"; left: 50%; top: -1.35rem;
+                            transform: translateX(-50%); }
+  }
+  @media (max-width: 780px) {
+    .shell { display: block; }
+    .rail { z-index: 1; height: auto; flex-direction: row; align-items: center;
+            overflow-x: auto; padding: .5rem; border-right: 0;
+            border-bottom: 1px solid var(--line); }
+    .brand { display: none; }
+    .rail a { flex: 1 0 auto; padding: .45rem .3rem; text-align: center; font-size: .78rem; }
+    .rail a[aria-current="page"] { box-shadow: inset 0 -2px 0 var(--accent); }
+    main { padding: .75rem; }
+    .workbench, .cards { grid-template-columns: minmax(0, 1fr); }
+    .stats { gap: .5rem; }
+    .stats .panel { padding: .6rem; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <h1>Autonomous Bug Reproducer</h1>
-  <span class="badge">Playground + Webhook API</span>
-  <button type="button" id="about-open" aria-controls="drawer" aria-expanded="false">
-    About &amp; Integration
-  </button>
-</header>
+<div class="shell" id="shell">
+<nav class="rail" aria-label="Pages">
+  <div class="brand">
+    <strong>Autonomous Bug Reproducer</strong>
+    <span>Playground + Webhook API</span>
+  </div>
+  <a href="#playground" data-nav="playground">Playground</a>
+  <a href="#history" data-nav="history">Run History</a>
+  <a href="#api" data-nav="api">API &amp; Webhooks</a>
+  <a href="#architecture" data-nav="architecture">Architecture</a>
+</nav>
 
-<main id="playground">
-  <div class="card">
-    <h2>Bug report</h2>
-    <div class="presets">
-      <button type="button" data-sample="real">Sample: Real Bug (markupsafe 2.1.1)</button>
-      <button type="button" data-sample="negative">
-        Sample: Negative Check (markupsafe 2.0.1)
-      </button>
-    </div>
-    <form id="form">
+<main>
+
+<section class="view" data-view="playground">
+  <div class="view-head">
+    <h1>Playground</h1>
+    <p>Turn a bug report into a verified, failing pytest.</p>
+  </div>
+  <div class="workbench">
+    <form id="form" class="panel">
+      <h2>Target &amp; prompt</h2>
+      <div class="presets">
+        <button type="button" data-sample="real">markupsafe 2.1.1 — Real Bug</button>
+        <button type="button" data-sample="negative">markupsafe 2.0.1 — Negative Check</button>
+      </div>
       <label for="repo_url">Repository URL</label>
       <input id="repo_url" type="url" required pattern="https://.+" maxlength="500"
              placeholder="https://github.com/owner/repo">
-      <label for="commit">Commit, tag or branch (optional)</label>
+      <label for="commit">Commit SHA, tag or branch (optional)</label>
       <input id="commit" maxlength="100" placeholder="Defaults to HEAD">
       <label for="issue">Issue description</label>
-      <textarea id="issue" rows="11" required maxlength="20000"
+      <textarea id="issue" rows="14" required maxlength="20000"
                 placeholder="What happens, what you expected, and any traceback"></textarea>
-      <label for="token">Access Token</label>
-      <input id="token" type="password" autocomplete="off"
-             placeholder="Optional when running locally">
-      <p class="note">Kept in this tab only (sessionStorage).</p>
-      <button id="submit" class="primary">Reproduce Bug</button>
+      <button id="submit" class="primary" title="Cmd+Enter or Ctrl+Enter">
+        Run Reproduction (⌘+Enter)
+      </button>
     </form>
-  </div>
 
-  <div class="card" aria-live="polite">
-    <h2>Verification report</h2>
-    <p id="empty" class="muted">Pick a sample or describe a bug, then select Reproduce Bug.</p>
+    <aside class="panel" aria-label="Access and guardrails">
+      <label for="token">Access Token</label>
+      <input id="token" type="password" autocomplete="off" form="form" placeholder="X-Access-Token">
+      <p class="note"><span class="badge" id="auth-badge">checking auth…</span></p>
+      <p class="note">Kept in this tab only (sessionStorage).</p>
+      <dl>
+        <dt>Max Attempts</dt><dd><span class="pill">__MAX_ATTEMPTS__</span></dd>
+        <dt>Sandbox Timeout</dt><dd><span class="pill">30s</span></dd>
+        <dt>Network</dt><dd><span class="pill">Offline</span></dd>
+      </dl>
+      <p class="note">Guardrails are fixed on the server. The network is off while a test runs.</p>
+    </aside>
 
-    <div id="progress" hidden>
-      <div class="timer" id="timer" aria-live="off">0.0s</div>
-      <ol class="steps">
-        <li>1. Cloning repo &amp; building sandbox</li>
-        <li>2. Exploring code &amp; drafting pytest</li>
-        <li>3. Verifying traceback</li>
-      </ol>
-      <p class="note">
-        Steps are estimated from elapsed time. The API replies only when the run is finished.
+    <div class="panel inspector" aria-live="polite">
+      <h2>Output inspector</h2>
+      <p id="empty" class="muted">
+        Pick a sample or describe a bug, then run the reproduction.
       </p>
-    </div>
+      <div id="progress" hidden>
+        <div class="timer" id="timer" aria-live="off">0.0s</div>
+        <ol class="steps">
+          <li>1. Cloning repo &amp; preparing sandbox</li>
+          <li>2. Exploring code &amp; drafting pytest</li>
+          <li>3. Verifying traceback</li>
+        </ol>
+        <p class="note">
+          Steps are estimated from elapsed time. The API replies only when the run is finished.
+        </p>
+      </div>
+      <p id="error" role="alert" hidden></p>
 
-    <p id="error" role="alert" hidden></p>
-
-    <section id="result" hidden>
-      <div class="row">
-        <div class="pills">
-          <span id="status" class="status"></span>
-          <span class="pill" id="attempts"></span>
-          <span class="pill" id="duration"></span>
+      <div id="result" hidden>
+        <div class="tabs" role="tablist" aria-label="Result">
+          <button type="button" role="tab" id="tab-report" aria-controls="panel-report">
+            Report</button>
+          <button type="button" role="tab" id="tab-test" aria-controls="panel-test">
+            Test Code</button>
+          <button type="button" role="tab" id="tab-logs" aria-controls="panel-logs">
+            Traceback &amp; Logs</button>
+          <button type="button" role="tab" id="tab-json" aria-controls="panel-json">
+            Raw JSON</button>
         </div>
-        <button type="button" id="download">Download report.md</button>
+        <div role="tabpanel" id="panel-report" aria-labelledby="tab-report">
+          <div class="row">
+            <div class="pills">
+              <span id="status" class="badge"></span>
+              <span class="pill" id="attempts"></span>
+              <span class="pill" id="duration"></span>
+            </div>
+            <button type="button" id="download">Download report.md</button>
+          </div>
+          <p id="summary"></p>
+        </div>
+        <div role="tabpanel" id="panel-test" aria-labelledby="tab-test">
+          <div class="row">
+            <h3 id="test-title">test_repro.py</h3>
+            <button type="button" class="small" data-copy="repro_test_code">Copy Test</button>
+          </div>
+          <pre id="repro_test_code"></pre>
+        </div>
+        <div role="tabpanel" id="panel-logs" aria-labelledby="tab-logs">
+          <div class="row"><h3>Matched traceback</h3></div>
+          <pre id="matched_traceback"></pre>
+          <div class="row"><h3>stdout (last run)</h3></div>
+          <pre id="stdout"></pre>
+          <div class="row"><h3>stderr (last run)</h3></div>
+          <pre id="stderr"></pre>
+        </div>
+        <div role="tabpanel" id="panel-json" aria-labelledby="tab-json">
+          <div class="row">
+            <h3>ReproReport</h3>
+            <button type="button" class="small" data-copy="raw-json">Copy JSON</button>
+          </div>
+          <pre id="raw-json"></pre>
+        </div>
       </div>
-      <p id="summary"></p>
-      <div class="row">
-        <h3 id="test-title">Reproduction test (repro_test_code)</h3>
-        <button type="button" class="small" data-copy="repro_test_code">Copy Test</button>
-      </div>
-      <pre id="repro_test_code"></pre>
-      <div class="row"><h3>Matched traceback (matched_traceback)</h3></div>
-      <pre id="matched_traceback"></pre>
-    </section>
+    </div>
   </div>
-</main>
+</section>
 
-<div class="backdrop" id="backdrop" hidden></div>
-<aside id="drawer" role="dialog" aria-modal="true" aria-labelledby="about-title" inert>
-  <div class="drawer-head">
-    <h2 id="about-title">About &amp; Integration</h2>
-    <button type="button" id="about-close" aria-label="Close">&times;</button>
+<section class="view" data-view="history" hidden>
+  <div class="view-head">
+    <h1>Run History</h1>
+    <p>The last 25 playground runs, stored in this browser only. Access tokens are not saved.</p>
   </div>
+  <div class="stats">
+    <div class="panel"><h3>Total Runs</h3><strong id="stat-total">0</strong></div>
+    <div class="panel"><h3>Reproduced</h3><strong id="stat-reproduced" class="good">0</strong></div>
+    <div class="panel"><h3>Avg Duration</h3><strong id="stat-duration">—</strong></div>
+  </div>
+  <div class="panel">
+    <div class="row" style="margin-top: 0">
+      <h2 style="margin: 0">Traces</h2>
+      <button type="button" class="small danger" id="clear-history">Clear History</button>
+    </div>
+    <p class="muted" id="history-empty">No runs yet. Completed playground runs appear here.</p>
+    <div class="scroll" id="history-table">
+      <table>
+        <thead>
+          <tr><th>Timestamp</th><th>Repo + Commit</th><th>Status</th><th>Attempts</th>
+            <th>Duration</th></tr>
+        </thead>
+        <tbody id="history-body"></tbody>
+      </table>
+    </div>
+  </div>
+</section>
 
-  <section>
+<section class="view" data-view="api" hidden>
+  <div class="view-head">
+    <h1>API &amp; Webhooks</h1>
+    <p id="sync-note"></p>
+  </div>
+  <div class="panel">
     <h2>Why This Exists (Zero-Touch Triage)</h2>
-    <p>This page is an interactive playground. In production, nobody needs to type a bug
-      description: a machine calls <code>POST /api/reproduce</code> when something breaks.</p>
-    <ul>
-      <li><b>GitHub issues:</b> a workflow runs when an issue is labeled <code>bug</code>
-        (snippet below).</li>
-      <li><b>Sentry / Datadog alerts:</b> send the stack trace as <code>issue</code> and the
-        release's commit as <code>commit</code>.</li>
-      <li><b>Pre-fix guardrail:</b> an AI coding agent gets a failing test first, and only
-        then attempts a patch.</li>
-    </ul>
+    <p class="muted">The playground is for trying it out. In production nobody needs to type a
+      bug description: a machine calls <code>POST /api/reproduce</code> when something breaks,
+      such as a CI job on a <code>bug</code> label or a relay for Sentry and Datadog alerts. An
+      AI coding agent can then start from a failing test instead of a guess.</p>
     <p class="note">Don't point a raw webhook at this API. It expects its own JSON and token
       header, and a run can take minutes, so put a CI job or a small relay in between.</p>
-  </section>
+  </div>
+  <div class="panel">
+    <h2>Copy-Paste Integration Snippets</h2>
+    <p class="note warn" id="local-note" hidden>This page is on a local address, which GitHub's
+      runners cannot reach. Deploy first, or replace the URL.</p>
+    <div class="tabs" role="tablist" aria-label="Language">
+      <button type="button" role="tab" id="tab-curl" aria-controls="panel-curl">cURL</button>
+      <button type="button" role="tab" id="tab-python" aria-controls="panel-python">
+        Python (requests)</button>
+      <button type="button" role="tab" id="tab-actions" aria-controls="panel-actions">
+        GitHub Actions</button>
+    </div>
+    <div role="tabpanel" id="panel-curl" aria-labelledby="tab-curl">
+      <div class="row">
+        <h3>POST /api/reproduce</h3>
+        <button type="button" class="small" data-copy="curl-snippet">Copy</button>
+      </div>
+      <pre id="curl-snippet"></pre>
+    </div>
+    <div role="tabpanel" id="panel-python" aria-labelledby="tab-python">
+      <div class="row">
+        <h3>reproduce.py</h3>
+        <button type="button" class="small" data-copy="python-snippet">Copy</button>
+      </div>
+      <pre id="python-snippet"></pre>
+    </div>
+    <div role="tabpanel" id="panel-actions" aria-labelledby="tab-actions">
+      <div class="row">
+        <h3>.github/workflows/bug-repro.yml</h3>
+        <button type="button" class="small" data-copy="workflow-snippet">Copy</button>
+      </div>
+      <pre id="workflow-snippet"></pre>
+      <p class="note">The issue title and body come from the GitHub event, through
+        <code>env:</code>. Add the token as the repository secret
+        <code>REPRO_ACCESS_TOKEN</code>. Only public repositories can be cloned. Each run spends
+        LLM and sandbox credits, so check who can apply the label, including through issue
+        templates.</p>
+    </div>
+  </div>
+  <div class="panel scroll">
+    <h2>Endpoints</h2>
+    <table>
+      <thead><tr><th>Endpoint</th><th>Auth</th><th>Returns</th></tr></thead>
+      <tbody>
+        <tr><td><code>GET /health</code></td><td>None</td>
+          <td><code>{"status": "ok"}</code></td></tr>
+        <tr><td><code>GET /api/config</code></td><td>None</td>
+          <td><code>{"model", "sandbox_backend", "auth_required"}</code></td></tr>
+        <tr><td><code>POST /api/reproduce</code></td>
+          <td><code>X-Access-Token</code>, if the server sets one</td>
+          <td>The report below. 401 bad token, 422 bad input, 429 a run is in progress.</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <div class="panel scroll">
+    <h2>JSON schema</h2>
+    <table>
+      <thead><tr><th>Request field</th><th>Type</th><th>Rules</th></tr></thead>
+      <tbody>
+        <tr><td><code>repo_url</code></td><td>string</td>
+          <td><code>https://</code> only, at most 500 characters</td></tr>
+        <tr><td><code>commit</code></td><td>string or null</td>
+          <td>SHA, tag or branch. Empty means HEAD.</td></tr>
+        <tr><td><code>issue</code></td><td>string</td><td>1 to 20,000 characters</td></tr>
+      </tbody>
+    </table>
+    <table style="margin-top: 1rem">
+      <thead><tr><th>Response field</th><th>Type</th><th>Meaning</th></tr></thead>
+      <tbody>
+        <tr><td><code>status</code></td><td>string</td>
+          <td><code>REPRODUCED</code>, <code>NOT_REPRODUCED</code> or <code>ERROR</code></td></tr>
+        <tr><td><code>repro_test_code</code></td><td>string or null</td>
+          <td>The test, or the last one tried</td></tr>
+        <tr><td><code>matched_traceback</code></td><td>string or null</td>
+          <td>Set when reproduced</td></tr>
+        <tr><td><code>iterations_used</code></td><td>integer</td><td>Tests written</td></tr>
+        <tr><td><code>total_duration_sec</code></td><td>number</td><td>Wall-clock time</td></tr>
+        <tr><td><code>summary</code></td><td>string</td><td>Why it ended this way</td></tr>
+        <tr><td><code>stdout</code>, <code>stderr</code></td><td>string or null</td>
+          <td>Output of the last test run</td></tr>
+      </tbody>
+    </table>
+  </div>
+</section>
 
-  <section>
+<section class="view" data-view="architecture" hidden>
+  <div class="view-head">
+    <h1>Architecture &amp; Benchmarks</h1>
+    <p>How a bug report becomes a verified failing test.</p>
+  </div>
+  <div class="panel">
     <h2>System Architecture &amp; Guardrails</h2>
     <ol class="flow">
-      <li>Event Trigger</li>
+      <li>Trigger (UI / Webhook)</li>
       <li>Repo Clone</li>
-      <li>LangGraph Loop (max 6 attempts)</li>
+      <li>LangGraph Loop (Max __MAX_ATTEMPTS__)</li>
       <li>Offline E2B / Docker Sandbox</li>
-      <li>2-Stage Traceback Verifier</li>
-      <li>Failing pytest</li>
+      <li>2-Stage Verifier</li>
+      <li>Verified Pytest</li>
     </ol>
-    <ul>
-      <li>The test runs with networking off, for at most 30 seconds. Dependency installation
-        does use the network.</li>
-      <li>Verification is an exit-code gate, then a model check that the traceback matches the
-        report. It can still be wrong, so read the test.</li>
-      <li>One run at a time (others get HTTP 429), <code>https://</code> repositories only,
-        and an access token when the server sets one.</li>
-    </ul>
-  </section>
+  </div>
+  <div class="cards">
+    <div class="panel"><h2>1. Read-only <code>/workspace</code></h2>
+      <p>With Docker the repository is mounted read-only. With E2B the test gets a throwaway
+        copy. The agent's own tools can only search and read.</p></div>
+    <div class="panel"><h2>2. <code>network_disabled=True</code></h2>
+      <p>Tests run offline for at most 30 seconds. E2B switches internet access off once
+        dependencies are installed. Installing them does use the network.</p></div>
+    <div class="panel"><h2>3. Deterministic Exit-Code Gate <code>0/2/3/4/5</code></h2>
+      <p>A passing test, a collection, internal or usage error, or no tests found is never a
+        reproduction. Timeouts and the test's own mistakes are rejected too.</p></div>
+    <div class="panel"><h2>4. LLM Traceback Verification</h2>
+      <p>A model then checks that the failure is the reported problem. It can still be wrong,
+        so read the test before relying on it.</p></div>
+  </div>
+  <div class="panel scroll">
+    <h2>Benchmark &amp; Evaluation Results</h2>
+    <table>
+      <thead><tr><th>Check</th><th>Result</th></tr></thead>
+      <tbody>
+        <tr><td>Unit and integration tests</td><td>127+</td></tr>
+        <tr><td>Verifier evaluation</td><td>26 / 32</td></tr>
+        <tr><td><code>markupsafe 2.1.1</code> (real bug)</td>
+          <td><span class="badge REPRODUCED">REPRODUCED</span> 1 attempt, ~19s</td></tr>
+        <tr><td><code>markupsafe 2.0.1</code> (negative check)</td><td>74s</td></tr>
+      </tbody>
+    </table>
+    <p class="note">Point-in-time results from our own runs. Timings vary with the model and
+      sandbox, and this is not a SWE-bench score.</p>
+  </div>
+</section>
 
-  <section>
-    <h2>Copy-Paste Integration Snippets</h2>
-    <p class="note" id="local-note" hidden>This page is on a local address, which GitHub's
-      runners cannot reach. Deploy first, or replace the URL.</p>
-    <div class="row">
-      <h3>cURL (POST /api/reproduce)</h3>
-      <button type="button" class="small" data-copy="curl-snippet">Copy</button>
-    </div>
-    <pre id="curl-snippet" class="snippet">__CURL__</pre>
-    <div class="row">
-      <h3>GitHub Actions (.github/workflows/repro.yml)</h3>
-      <button type="button" class="small" data-copy="workflow-snippet">Copy</button>
-    </div>
-    <pre id="workflow-snippet" class="snippet">__WORKFLOW__</pre>
-    <p class="note">Add the token as the repository secret <code>REPRO_ACCESS_TOKEN</code>.
-      The service can only clone public repositories. Each run spends LLM and sandbox
-      credits, so check who can apply the label, including through issue templates.</p>
-  </section>
-</aside>
+</main>
+</div>
+
+<div class="backdrop" id="backdrop" hidden></div>
+<div class="drawer" id="drawer" role="dialog" aria-modal="true"
+     aria-labelledby="drawer-title" inert>
+  <div class="drawer-head">
+    <h2 id="drawer-title">Run detail</h2>
+    <button type="button" id="drawer-close" aria-label="Close">&times;</button>
+  </div>
+  <div class="pills">
+    <span class="badge" id="run-status"></span>
+    <span class="pill" id="run-target"></span>
+  </div>
+  <button type="button" class="primary" id="load-run">Load back into Playground</button>
+  <div class="row"><h3>test_repro.py</h3></div>
+  <pre id="run-test"></pre>
+  <div class="row"><h3 id="run-trace-title">Matched traceback</h3></div>
+  <pre id="run-trace"></pre>
+</div>
 
 <script>
 const SAMPLES = __SAMPLES__;
-const $ = (id) => document.getElementById(id);
-const steps = document.querySelectorAll("ol.steps li");
+const WORKFLOW = __WORKFLOW__;
+const VIEWS = ["playground", "history", "api", "architecture"];
+const HISTORY_KEY = "bugReproducer.history";
+const HISTORY_LIMIT = 25;
 // Seconds after which steps 2 and 3 are shown as active. An estimate, not server state.
 const STEP_STARTS = [0, 6, 20];
-let lastRun = null;
+const $ = (id) => document.getElementById(id);
+const all = (selector) => document.querySelectorAll(selector);
+const steps = all("ol.steps li");
+let view = "playground";
+let running = false;
+let authRequired = null;
+let lastRun = null;    // {report, request} shown in the inspector
+let openedRun = null;  // history entry shown in the drawer
+let opener = null;     // element to focus when the drawer closes
+
+// ---- navigation -------------------------------------------------------------
+
+function route() {
+  const name = location.hash.slice(1);
+  view = VIEWS.includes(name) ? name : "playground";
+  for (const section of all("[data-view]")) section.hidden = section.dataset.view !== view;
+  for (const link of all("[data-nav]")) {
+    if (link.dataset.nav === view) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+  closeDrawer();
+  if (view === "history") renderHistory();
+  if (view === "api") renderSnippets();
+  window.scrollTo(0, 0);
+}
+
+// ---- tabs -------------------------------------------------------------------
+
+function selectTab(tab) {
+  for (const other of tab.parentElement.querySelectorAll('[role="tab"]')) {
+    const selected = other === tab;
+    other.setAttribute("aria-selected", String(selected));
+    other.tabIndex = selected ? 0 : -1;
+    $(other.getAttribute("aria-controls")).hidden = !selected;
+  }
+}
+
+for (const list of all('[role="tablist"]')) {
+  const tabs = [...list.querySelectorAll('[role="tab"]')];
+  tabs.forEach((tab, index) => {
+    tab.addEventListener("click", () => selectTab(tab));
+    tab.addEventListener("keydown", (event) => {
+      const move = { ArrowLeft: -1, ArrowRight: 1 }[event.key];
+      if (!move) return;
+      const next = tabs[(index + move + tabs.length) % tabs.length];
+      selectTab(next);
+      next.focus();
+    });
+  });
+  selectTab(tabs[0]);
+}
+
+// ---- server config and token ------------------------------------------------
+
+function showAuth() {
+  const badge = $("auth-badge");
+  const hasToken = Boolean($("token").value.trim());
+  if (authRequired === null) {
+    badge.textContent = "Auth status unknown";
+    badge.className = "badge warn";
+  } else if (authRequired) {
+    badge.textContent = hasToken ? "Auth on · token entered" : "Auth on · token needed";
+    badge.className = "badge " + (hasToken ? "good" : "warn");
+  } else {
+    badge.textContent = "Auth off";
+    badge.className = "badge warn";
+  }
+}
+
+async function loadConfig() {
+  try {
+    const response = await fetch("/api/config");
+    if (!response.ok) throw new Error(response.status);
+    const config = await response.json();
+    authRequired = config.auth_required;
+  } catch {
+    authRequired = null;  // the badge says the status is unknown
+  }
+  showAuth();
+}
 
 // Session convenience: the token survives reloads in this tab only.
 $("token").value = sessionStorage.getItem("accessToken") || "";
 $("token").addEventListener("input", () => {
   sessionStorage.setItem("accessToken", $("token").value);
+  showAuth();
 });
 
-for (const pre of document.querySelectorAll("pre.snippet")) {
-  pre.textContent = pre.textContent.replaceAll("__ORIGIN__", window.location.origin);
-}
-$("local-note").hidden = !["localhost", "127.0.0.1", "0.0.0.0"].includes(location.hostname);
+// ---- form -------------------------------------------------------------------
 
-for (const button of document.querySelectorAll("[data-sample]")) {
-  button.addEventListener("click", () => {
-    const sample = SAMPLES[button.dataset.sample];
-    for (const field of ["repo_url", "commit", "issue"]) $(field).value = sample[field];
-  });
+function formValues() {
+  return {
+    repo_url: $("repo_url").value.trim(),
+    commit: $("commit").value.trim() || null,
+    issue: $("issue").value,
+  };
 }
 
-function setDrawer(open) {
-  $("drawer").classList.toggle("open", open);
-  $("drawer").inert = !open;
-  $("backdrop").hidden = !open;
-  $("playground").inert = open;
-  document.querySelector("header").inert = open;
-  $("about-open").setAttribute("aria-expanded", String(open));
-  if (open) $("about-close").focus();
-  else $("about-open").focus();
+function fillForm(values) {
+  for (const field of ["repo_url", "commit", "issue"]) $(field).value = values[field] || "";
+  renderSnippets();
 }
-$("about-open").addEventListener("click", () => setDrawer(true));
-$("about-close").addEventListener("click", () => setDrawer(false));
-$("backdrop").addEventListener("click", () => setDrawer(false));
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape" && $("drawer").classList.contains("open")) setDrawer(false);
-});
+
+for (const button of all("[data-sample]")) {
+  button.addEventListener("click", () => fillForm(SAMPLES[button.dataset.sample]));
+}
+for (const field of ["repo_url", "commit", "issue"]) {
+  $(field).addEventListener("input", renderSnippets);
+}
+
+// ---- display helpers --------------------------------------------------------
+
+const PYTHON_TOKEN = new RegExp([
+  String.raw`(#[^\n]*)`,
+  String.raw`((?:\b[rbfuRBFU]{1,2})?(?:"{3}[\s\S]*?"{3}|'{3}[\s\S]*?'{3}` +
+    String.raw`|"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'))`,
+  String.raw`(^[ \t]*@[\w.]+)`,
+  String.raw`\b(def|class)([ \t]+)(\w+)`,
+  String.raw`\b(False|None|True|and|as|assert|async|await|break|continue|del|elif|else|except` +
+    String.raw`|finally|for|from|global|if|import|in|is|lambda|nonlocal|not|or|pass|raise|return` +
+    String.raw`|try|while|with|yield)\b`,
+  String.raw`\b(\d+(?:\.\d+)?)\b`,
+].join("|"), "gm");
+
+// Colours Python source using text nodes only, so the code is never parsed as HTML.
+function highlight(target, code) {
+  target.textContent = "";
+  let end = 0;
+  const add = (text, kind) => {
+    if (!kind) return target.append(text);
+    const span = document.createElement("span");
+    span.className = "tok-" + kind;
+    span.textContent = text;
+    target.append(span);
+  };
+  for (const match of code.matchAll(PYTHON_TOKEN)) {
+    const [text, comment, string, decorator, def, space, name, keyword] = match;
+    add(code.slice(end, match.index));
+    if (def) {
+      add(def, "keyword");
+      add(space);
+      add(name, "name");
+    } else {
+      add(text, comment ? "comment" : string ? "string" : decorator ? "decorator"
+        : keyword ? "keyword" : "number");
+    }
+    end = match.index + text.length;
+  }
+  add(code.slice(end));
+}
+
+function setBadge(element, status) {
+  element.textContent = status;
+  element.className = "badge " + status;
+}
+
+const attemptsText = (count) => count + (count === 1 ? " attempt" : " attempts");
 
 async function copyText(text, button) {
   let copied = true;
@@ -426,11 +815,33 @@ async function copyText(text, button) {
   button.textContent = copied ? "Copied" : "Copy failed";
   setTimeout(() => { button.textContent = button.dataset.label; }, 1500);
 }
-for (const button of document.querySelectorAll("[data-copy]")) {
+for (const button of all("[data-copy]")) {
   button.addEventListener("click", () => copyText($(button.dataset.copy).textContent, button));
 }
 
-// Built in the browser, so /api/reproduce stays unchanged.
+// ---- output inspector -------------------------------------------------------
+
+function showReport(report, request) {
+  lastRun = { report, request };
+  setBadge($("status"), report.status);
+  $("attempts").textContent = attemptsText(report.iterations_used);
+  $("duration").textContent = report.total_duration_sec + "s";
+  $("summary").textContent = report.summary;
+  $("test-title").textContent =
+    report.status === "REPRODUCED" ? "test_repro.py" : "test_repro.py (last tried)";
+  highlight($("repro_test_code"), report.repro_test_code || "None");
+  document.querySelector('[data-copy="repro_test_code"]').disabled = !report.repro_test_code;
+  for (const field of ["matched_traceback", "stdout", "stderr"]) {
+    $(field).textContent = report[field] || "None";
+  }
+  $("raw-json").textContent = JSON.stringify(report, null, 2);
+  $("empty").hidden = true;
+  $("error").hidden = true;
+  $("result").hidden = false;
+  selectTab($("tab-report"));
+}
+
+// Built in the browser from the report.
 function reportMarkdown({ report, request }) {
   const block = (title, text, language = "") =>
     text ? `## ${title}\n\n~~~~${language}\n${text.trimEnd()}\n~~~~\n\n` : "";
@@ -440,7 +851,8 @@ function reportMarkdown({ report, request }) {
     `- Attempts: ${report.iterations_used}\n- Duration: ${report.total_duration_sec}s\n\n` +
     `## Summary\n\n${report.summary}\n\n` +
     block(title, report.repro_test_code, "python") +
-    block("Matched traceback", report.matched_traceback);
+    block("Matched traceback", report.matched_traceback) +
+    block("stdout", report.stdout) + block("stderr", report.stderr);
 }
 $("download").addEventListener("click", () => {
   const link = document.createElement("a");
@@ -450,27 +862,13 @@ $("download").addEventListener("click", () => {
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 });
 
+// ---- running ----------------------------------------------------------------
+
 function showStep(active) {
   steps.forEach((step, index) => {
     step.classList.toggle("done", index < active);
     step.classList.toggle("active", index === active);
   });
-}
-
-function showReport(report) {
-  $("status").textContent = report.status;
-  $("status").className = "status " + report.status;
-  const count = report.iterations_used;
-  $("attempts").textContent = count + (count === 1 ? " attempt" : " attempts");
-  $("duration").textContent = report.total_duration_sec + "s";
-  $("summary").textContent = report.summary;
-  $("test-title").textContent =
-    (report.status === "REPRODUCED" ? "Reproduction test" : "Last test tried") +
-    " (repro_test_code)";
-  $("repro_test_code").textContent = report.repro_test_code || "None";
-  document.querySelector('[data-copy="repro_test_code"]').disabled = !report.repro_test_code;
-  $("matched_traceback").textContent = report.matched_traceback || "None";
-  $("result").hidden = false;
 }
 
 function errorText(status, data) {
@@ -481,20 +879,20 @@ function errorText(status, data) {
   return detail || "Request failed with HTTP " + status + ". Check the server log.";
 }
 
-function setRunning(running) {
-  $("submit").disabled = running;
-  $("submit").textContent = running ? "Reproducing..." : "Reproduce Bug";
-  for (const button of document.querySelectorAll("[data-sample]")) button.disabled = running;
-  $("progress").hidden = !running;
+function setRunning(value) {
+  running = value;
+  $("submit").disabled = value;
+  $("submit").textContent = value ? "Reproducing…" : "Run Reproduction (⌘+Enter)";
+  for (const button of all("[data-sample]")) button.disabled = value;
+  $("load-run").disabled = value;
+  $("progress").hidden = !value;
+  document.querySelector('[data-nav="playground"]').classList.toggle("busy", value);
 }
 
 $("form").addEventListener("submit", async (event) => {
   event.preventDefault();
-  const request = {
-    repo_url: $("repo_url").value.trim(),
-    commit: $("commit").value.trim() || null,
-    issue: $("issue").value,
-  };
+  if (running) return;
+  const request = formValues();
   const started = performance.now();
   const tick = () => {
     const seconds = (performance.now() - started) / 1000;
@@ -518,8 +916,8 @@ $("form").addEventListener("submit", async (event) => {
       if (response.status === 401) $("token").focus();
       throw new Error(errorText(response.status, data));
     }
-    lastRun = { report: data, request };
-    showReport(data);
+    showReport(data, request);
+    saveRun(request, data);
   } catch (error) {
     $("error").textContent = error.message;
     $("error").hidden = false;
@@ -528,14 +926,208 @@ $("form").addEventListener("submit", async (event) => {
     setRunning(false);
   }
 });
+
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") closeDrawer();
+  if (event.key === "Enter" && (event.metaKey || event.ctrlKey) && view === "playground") {
+    event.preventDefault();
+    if (!running) $("form").requestSubmit();
+  }
+});
+
+// ---- history ----------------------------------------------------------------
+
+function loadHistory() {
+  try {
+    const entries = JSON.parse(localStorage.getItem(HISTORY_KEY));
+    return Array.isArray(entries) ? entries.filter((e) => e && e.report && e.request) : [];
+  } catch {
+    return [];
+  }
+}
+
+// Only the request body and the report are stored: never the access token.
+function saveRun(request, report) {
+  const entry = { time: new Date().toISOString(), request, report };
+  const entries = [entry, ...loadHistory()].slice(0, HISTORY_LIMIT);
+  while (entries.length) {
+    try {
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(entries));
+      break;
+    } catch {
+      entries.pop();  // storage is full or blocked: keep fewer
+    }
+  }
+  if (view === "history") renderHistory();
+}
+
+function target(request) {
+  const repo = request.repo_url.replace(/^https:\/\/(github\.com\/)?/, "");
+  const commit = request.commit || "HEAD";
+  return repo + " @ " + (/^[0-9a-f]{40}$/.test(commit) ? commit.slice(0, 12) : commit);
+}
+
+function renderHistory() {
+  const entries = loadHistory();
+  const reproduced = entries.filter((e) => e.report.status === "REPRODUCED").length;
+  const total = entries.reduce((sum, e) => sum + e.report.total_duration_sec, 0);
+  $("stat-total").textContent = entries.length;
+  $("stat-reproduced").textContent = reproduced;
+  $("stat-duration").textContent =
+    entries.length ? (total / entries.length).toFixed(1) + "s" : "—";
+  $("history-empty").hidden = entries.length > 0;
+  $("history-table").hidden = entries.length === 0;
+  $("clear-history").disabled = entries.length === 0;
+  $("history-body").replaceChildren(...entries.map(historyRow));
+}
+
+function historyRow(entry) {
+  const row = document.createElement("tr");
+  const cell = (content, className = "") => {
+    const td = document.createElement("td");
+    td.className = className;
+    td.append(content);
+    row.append(td);
+  };
+  const open = document.createElement("button");
+  open.type = "button";
+  open.textContent = new Date(entry.time).toLocaleString();
+  const badge = document.createElement("span");
+  setBadge(badge, entry.report.status);
+  cell(open);
+  cell(target(entry.request), "repo");
+  cell(badge);
+  cell(String(entry.report.iterations_used));
+  cell(entry.report.total_duration_sec + "s");
+  row.addEventListener("click", () => openDrawer(entry, open));
+  return row;
+}
+
+$("clear-history").addEventListener("click", () => {
+  if (!confirm("Delete all saved runs from this browser?")) return;
+  localStorage.removeItem(HISTORY_KEY);
+  renderHistory();
+});
+
+// ---- history drawer ---------------------------------------------------------
+
+function openDrawer(entry, from) {
+  const report = entry.report;
+  openedRun = entry;
+  opener = from;
+  setBadge($("run-status"), report.status);
+  $("run-target").textContent = target(entry.request);
+  highlight($("run-test"), report.repro_test_code || "None");
+  $("run-trace-title").textContent =
+    report.matched_traceback ? "Matched traceback" : "Last run output";
+  $("run-trace").textContent = report.matched_traceback ||
+    [report.stdout, report.stderr].filter(Boolean).join("\n") || "None";
+  setDrawer(true);
+  $("drawer-close").focus();
+}
+
+function setDrawer(open) {
+  $("drawer").classList.toggle("open", open);
+  $("drawer").inert = !open;
+  $("backdrop").hidden = !open;
+  $("shell").inert = open;
+}
+
+function closeDrawer() {
+  if (!$("drawer").classList.contains("open")) return;
+  setDrawer(false);
+  if (opener) opener.focus();
+}
+
+$("drawer-close").addEventListener("click", closeDrawer);
+$("backdrop").addEventListener("click", closeDrawer);
+$("load-run").addEventListener("click", () => {
+  if (running) return;
+  fillForm(openedRun.request);
+  showReport(openedRun.report, openedRun.request);
+  location.hash = "playground";
+});
+
+// ---- integration snippets ---------------------------------------------------
+
+// The Playground's values go into code people will paste and run, so each one is quoted.
+function renderSnippets() {
+  const values = formValues();
+  const body = {
+    repo_url: values.repo_url || "https://github.com/owner/repo",
+    commit: values.commit,
+    issue: values.issue || "Describe the bug here",
+  };
+  const url = location.origin + "/api/reproduce";
+  $("sync-note").textContent = values.repo_url || values.commit || values.issue
+    ? "Snippets use the values currently in the Playground."
+    : "Snippets show placeholders. Fill in the Playground and they update.";
+
+  // JSON.stringify escapes newlines, so no line of the body can end the heredoc early.
+  $("curl-snippet").textContent = [
+    `curl -sS -X POST "${url}" \\`,
+    `  -H "Content-Type: application/json" \\`,
+    `  -H "X-Access-Token: $ACCESS_TOKEN" \\`,
+    `  --data-binary @- <<'JSON'`,
+    JSON.stringify(body, null, 2),
+    "JSON",
+  ].join("\n");
+
+  const literal = (value) => (value === null ? "None" : JSON.stringify(value));
+  $("python-snippet").textContent = [
+    "import os",
+    "",
+    "import requests",
+    "",
+    "payload = {",
+    ...Object.entries(body).map(([key, value]) => `    "${key}": ${literal(value)},`),
+    "}",
+    "",
+    "response = requests.post(",
+    `    "${url}",`,
+    "    json=payload,",
+    '    headers={"X-Access-Token": os.environ.get("ACCESS_TOKEN", "")},',
+    "    timeout=900,  # the reply arrives only when the run finishes",
+    ")",
+    "response.raise_for_status()",
+    "report = response.json()",
+    'print(report["status"], report["summary"], sep="\\n")',
+    'if report["status"] == "REPRODUCED":',
+    '    print(report["repro_test_code"])',
+  ].join("\n");
+
+  // Characters that could start a GitHub ${{ }} expression or break the YAML are refused.
+  const repo = /^https:\/\/[^\s${}"'\\]+$/.test(values.repo_url) ? values.repo_url : "";
+  const commit = /^[A-Za-z0-9_][A-Za-z0-9._\/~^-]*$/.test(values.commit || "")
+    ? values.commit : "";
+  const pinned = repo ? [
+    "          # Pinned from the Playground. Delete these to test this repository instead.",
+    `          TARGET_REPO: ${JSON.stringify(repo)}`,
+    `          TARGET_COMMIT: ${JSON.stringify(commit)}`,
+  ].join("\n") + "\n" : "";
+  $("workflow-snippet").textContent = WORKFLOW
+    .replace("__ORIGIN__", () => location.origin)
+    .replace("          # __TARGET__\n", () => pinned);
+}
+
+$("local-note").hidden = !["localhost", "127.0.0.1", "0.0.0.0"].includes(location.hostname);
+window.addEventListener("hashchange", route);
+renderSnippets();
+route();
+loadConfig();
 </script>
 </body>
 </html>
 """
 
+
+def _script_value(value: object) -> str:
+    """JSON for the page script. "<" is escaped so no text can close the script element."""
+    return json.dumps(value).replace("<", "\\u003c")
+
+
 PAGE = (
-    _TEMPLATE.replace("__CURL__", html.escape(CURL_SNIPPET))
-    .replace("__WORKFLOW__", html.escape(WORKFLOW_SNIPPET))
-    # "<" is escaped so that no sample text can close the script element.
-    .replace("__SAMPLES__", json.dumps(SAMPLES).replace("<", "\\u003c"))
+    _TEMPLATE.replace("__MAX_ATTEMPTS__", str(MAX_ITERATIONS))
+    .replace("__WORKFLOW__", _script_value(WORKFLOW_SNIPPET))
+    .replace("__SAMPLES__", _script_value(SAMPLES))
 )
