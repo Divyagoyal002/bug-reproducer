@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 
 import docker
+from docker.credentials.errors import StoreError
 from docker.errors import DockerException, ImageNotFound
 from docker.types import LogConfig, Mount
 from requests.exceptions import RequestException
@@ -19,8 +20,13 @@ TEST_FILENAME = "test_repro.py"
 CONTAINER_LABEL = "bug-reproducer.sandbox"
 
 # Colima only shares $HOME with its VM by default, so the macOS temp dir
-# (/var/folders/...) cannot be bind-mounted. Keep scratch dirs under $HOME.
-DEFAULT_WORK_DIR = Path.home() / ".cache" / "bug-reproducer"
+# (/var/folders/...) cannot be bind-mounted. Keep everything under $HOME.
+APP_DIR = Path.home() / ".bug-reproducer"
+DEFAULT_WORK_DIR = APP_DIR / "tmp"
+# pytest only discovers conftest.py next to or above the test file, and the test lives
+# in /sandbox. These are loaded as plugins so the repo's fixtures are available.
+CONFTEST_PATHS = ("conftest.py", "tests/conftest.py", "test/conftest.py")
+PLUGIN_LOAD_ERROR = "Error while loading plugin"
 
 
 def _tail(raw: bytes) -> str:
@@ -63,9 +69,24 @@ class DockerSandbox:
         try:
             self.client.images.get(self.image)
         except ImageNotFound:
+            if self.image != IMAGE_TAG:
+                raise  # a repo image is built by src.sandbox.workspace, never from here
             # Passing the Dockerfile alone avoids sending the project as build context.
             with DOCKERFILE.open("rb") as dockerfile:
-                self.client.images.build(fileobj=dockerfile, tag=self.image, rm=True)
+                self.build(fileobj=dockerfile, tag=self.image, rm=True)
+
+    def build(self, **kwargs) -> None:
+        """`images.build` that survives a broken credential helper.
+
+        A config left behind by Docker Desktop names a helper that no longer works. Only
+        public images are pulled here, so retry without sending any credentials.
+        """
+        try:
+            self.client.images.build(**kwargs)
+        except StoreError:
+            self.client.api._set_auth_headers = lambda headers: None
+            kwargs["fileobj"].seek(0)
+            self.client.images.build(**kwargs)
 
     def run_test(self, repo_path: str, test_code: str) -> ExecutionResult:
         """Run `test_code` with pytest against the repo mounted read-only at /workspace.
@@ -84,21 +105,33 @@ class DockerSandbox:
                 prefix="sandbox-", dir=self.work_dir, ignore_cleanup_errors=True
             ) as scratch:
                 Path(scratch, TEST_FILENAME).write_text(test_code, encoding="utf-8")
-                return self._run_container(repo, Path(scratch).resolve())
+                return self._run_with_conftests(repo, Path(scratch).resolve())
         except (DockerException, RequestException, OSError) as exc:
             return self._error(f"sandbox error: {exc}", started)
 
-    def _run_container(self, repo: Path, scratch: Path) -> ExecutionResult:
+    def _run_with_conftests(self, repo: Path, scratch: Path) -> ExecutionResult:
+        plugins = [
+            path.removesuffix(".py").replace("/", ".")
+            for path in CONFTEST_PATHS
+            if (repo / path).is_file()
+        ]
+        result = self._run_container(repo, scratch, plugins)
+        if plugins and PLUGIN_LOAD_ERROR in result.stdout + result.stderr:
+            # A conftest that cannot be imported would fail every test; run without it.
+            reason = result.stderr[-1000:]
+            result = self._run_container(repo, scratch, [])
+            note = f"\nsandbox: repo conftest.py was skipped, it failed to load:\n{reason}"
+            result.stderr = (result.stderr + note)[-OUTPUT_LIMIT:]
+        return result
+
+    def _run_container(self, repo: Path, scratch: Path, plugins: list[str]) -> ExecutionResult:
+        command = ["python", "-m", "pytest", f"/sandbox/{TEST_FILENAME}"]
+        command += ["--rootdir=/workspace", "-p", "no:cacheprovider"]
+        for plugin in plugins:
+            command += ["-p", plugin]
         container = self.client.containers.create(
             self.image,
-            command=[
-                "python",
-                "-m",
-                "pytest",
-                f"/sandbox/{TEST_FILENAME}",
-                "-p",
-                "no:cacheprovider",
-            ],
+            command=command,
             # The Mount API fails loudly on a source the VM cannot see; `-v` would
             # silently mount an empty directory instead.
             mounts=[

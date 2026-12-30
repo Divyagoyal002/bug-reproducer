@@ -3,7 +3,7 @@ from pathlib import Path
 
 import pytest
 
-from src.sandbox.runner import DEFAULT_WORK_DIR
+from src.sandbox.runner import DEFAULT_WORK_DIR, DockerSandbox
 
 
 @pytest.fixture
@@ -15,3 +15,14 @@ def repo():
         (root / "calc.py").write_text("def divide(a, b):\n    return a / b\n")
         (root / "file.py").write_text("ORIGINAL = True\n")
         yield root
+
+
+@pytest.fixture(scope="session")
+def sandbox():
+    box = DockerSandbox()
+    try:
+        box.client.ping()
+    except Exception as exc:
+        pytest.skip(f"Docker daemon unavailable (run `colima start`): {exc}")
+    box.ensure_image()
+    return box

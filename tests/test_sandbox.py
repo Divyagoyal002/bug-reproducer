@@ -5,17 +5,6 @@ import pytest
 from src.sandbox.runner import CONTAINER_LABEL, OUTPUT_LIMIT, DockerSandbox
 
 
-@pytest.fixture(scope="module")
-def sandbox():
-    box = DockerSandbox()
-    try:
-        box.client.ping()
-    except Exception as exc:
-        pytest.skip(f"Docker daemon unavailable (run `colima start`): {exc}")
-    box.ensure_image()
-    return box
-
-
 def leftover_containers(sandbox):
     return sandbox.client.containers.list(all=True, filters={"label": CONTAINER_LABEL})
 
@@ -116,3 +105,30 @@ def test_missing_repo_is_reported_not_raised(tmp_path):
 
     assert result.exit_code == -1
     assert "not a directory" in result.stderr
+
+
+@pytest.mark.parametrize("folder", [".", "tests"])
+def test_repo_conftest_fixtures_are_available(sandbox, repo, folder):
+    (repo / folder).mkdir(exist_ok=True)
+    (repo / folder / "conftest.py").write_text(
+        "import pytest\n\n@pytest.fixture\ndef answer():\n    return 42\n"
+    )
+    result = sandbox.run_test(str(repo), "def test_fx(answer):\n    assert answer == 42\n")
+
+    assert result.exit_code == 0, result.stdout + result.stderr
+
+
+def test_broken_conftest_is_skipped(sandbox, repo):
+    (repo / "conftest.py").write_text("import not_installed_dependency\n")
+    result = sandbox.run_test(str(repo), "def test_ok():\n    pass\n")
+
+    assert result.exit_code == 0
+    assert "conftest.py was skipped" in result.stderr
+
+
+def test_missing_repo_image_is_not_replaced_by_the_base_image(sandbox, repo):
+    box = DockerSandbox(image="repro-repo:does-not-exist")
+    result = box.run_test(str(repo), "def test_ok():\n    pass\n")
+
+    assert result.exit_code == -1
+    assert "sandbox error" in result.stderr
