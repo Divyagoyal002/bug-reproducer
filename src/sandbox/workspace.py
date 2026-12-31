@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import logging
 import os
 import re
 import subprocess
@@ -15,6 +16,8 @@ from pathlib import Path
 from docker.errors import BuildError, DockerException, ImageNotFound
 from requests.exceptions import RequestException
 
+from src.config import load_settings
+from src.runlog import step
 from src.sandbox.runner import APP_DIR, DOCKERFILE, IMAGE_TAG, DockerSandbox
 
 WORKSPACES_DIR = APP_DIR / "workspaces"
@@ -24,6 +27,8 @@ SHORT_SHA = 12
 _MANIFESTS = ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt")
 _SKIP_ANYWHERE = {".git", "__pycache__", "node_modules", ".tox"}
 _SKIP_AT_ROOT = {".venv", "venv"}
+
+log = logging.getLogger(__name__)
 
 
 class WorkspaceError(Exception):
@@ -97,7 +102,8 @@ def checkout(repo: str, commit: str | None = None, root: Path = WORKSPACES_DIR) 
         local = local.resolve()
         if commit:
             return _clone(str(local), commit, root)
-        if sys.platform == "darwin" and not local.is_relative_to(Path.home().resolve()):
+        mounted = load_settings().sandbox_backend == "docker"  # E2B uploads a copy instead
+        if mounted and sys.platform == "darwin" and not local.is_relative_to(Path.home().resolve()):
             raise WorkspaceError(f"Colima can only mount paths under your home folder: {local}")
         if (local / ".git").exists():
             return local, _git("rev-parse", "HEAD", cwd=local)[:SHORT_SHA]
@@ -209,6 +215,10 @@ def prepare_workspace(
     root: Path = WORKSPACES_DIR,
     sandbox: DockerSandbox | None = None,
 ) -> Workspace:
-    path, short_sha = checkout(repo, commit, root)
-    image = build_image(sandbox or DockerSandbox(), path, short_sha)
+    with step("Check out repository"):
+        path, short_sha = checkout(repo, commit, root)
+        log.info("checked out %s at %s", short_sha, path)
+    with step("Build sandbox image"):
+        image = build_image(sandbox or DockerSandbox(), path, short_sha)
+        log.info("using image %s", image)
     return Workspace(path=path, short_sha=short_sha, image=image)

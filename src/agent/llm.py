@@ -2,6 +2,7 @@
 
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Protocol, TypeVar
 
@@ -29,6 +30,8 @@ CLAUDE_FALLBACK_PREFIXES = (
 )
 
 Schema = TypeVar("Schema", bound=BaseModel)
+
+_NOT_AN_API = "the model endpoint did not return a model reply; check the base URL"
 
 
 class LLMError(Exception):
@@ -113,6 +116,7 @@ class LLMClient:
         )
 
     def _complete(self, messages: list[dict], timeout: float | None, **extra):
+        started = time.monotonic()
         try:
             response = self._client.chat.completions.create(
                 model=self.model,
@@ -124,8 +128,12 @@ class LLMClient:
             )
         except openai.OpenAIError as exc:
             raise LLMError(f"{type(exc).__name__}: {exc}") from exc
+        # A wrong base URL can answer 200 with a web page, which the SDK passes through.
+        if not hasattr(response, "choices"):
+            raise LLMError(_NOT_AN_API)
         if not response.choices:
             raise LLMError("the model endpoint returned no choices")
+        log.info("model %s replied in %.1fs", self.model, time.monotonic() - started)
         return response.choices[0].message
 
     def chat(
@@ -189,6 +197,7 @@ class AnthropicClient:
             extra["timeout"] = timeout
         if self.model.startswith(CLAUDE_FALLBACK_PREFIXES):
             extra |= {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
+        started = time.monotonic()
         try:
             response = self._client.beta.messages.create(
                 model=self.model,
@@ -199,6 +208,9 @@ class AnthropicClient:
         # The SDK raises TypeError when it finds no credentials at all.
         except (anthropic.AnthropicError, TypeError) as exc:
             raise LLMError(f"{type(exc).__name__}: {exc}") from exc
+        if not hasattr(response, "stop_reason"):
+            raise LLMError(_NOT_AN_API)
+        log.info("model %s replied in %.1fs", self.model, time.monotonic() - started)
         if response.stop_reason == "refusal":
             raise LLMError("the model declined the request")
         return response

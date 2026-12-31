@@ -1,5 +1,6 @@
 """Run one reproduction test inside a locked-down, throwaway Docker container."""
 
+import logging
 import os
 import tempfile
 import time
@@ -27,6 +28,8 @@ DEFAULT_WORK_DIR = APP_DIR / "tmp"
 # in /sandbox. These are loaded as plugins so the repo's fixtures are available.
 CONFTEST_PATHS = ("conftest.py", "tests/conftest.py", "test/conftest.py")
 PLUGIN_LOAD_ERROR = "Error while loading plugin"
+
+log = logging.getLogger(__name__)
 
 
 def _tail(raw: bytes) -> str:
@@ -154,6 +157,7 @@ class DockerSandbox:
         )
         try:
             started = time.monotonic()
+            log.info("running pytest in an offline container (%s)", self.image)
             container.start()
             timed_out = self._wait(container, started + self.timeout_sec)
             duration = time.monotonic() - started

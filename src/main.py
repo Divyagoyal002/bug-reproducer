@@ -9,9 +9,12 @@ from pathlib import Path
 from src.agent.graph import MAX_RUN_SECONDS, GraphState, ReproAgent
 from src.agent.llm import LLM, create_llm
 from src.config import load_settings
+from src.runlog import current_run_id, recording, redact, setup_logging, step
 from src.sandbox.factory import get_sandbox, sandbox_backend
 from src.sandbox.workspace import Workspace, WorkspaceError, checkout, prepare_workspace
 from src.schemas import ReportStatus, ReproReport
+
+log = logging.getLogger(__name__)
 
 EXIT_CODES = {ReportStatus.REPRODUCED: 0, ReportStatus.NOT_REPRODUCED: 1, ReportStatus.ERROR: 2}
 
@@ -82,10 +85,29 @@ def run_pipeline(
 ) -> tuple[ReproReport, GraphState | None]:
     """Workspace, then agent loop. `issue` is the text itself and is never read as a path."""
     started = time.monotonic()
+
+    def error_report(summary: str) -> ReproReport:
+        return ReproReport(
+            status=ReportStatus.ERROR,
+            iterations_used=0,
+            total_duration_sec=round(time.monotonic() - started, 2),
+            summary=summary,
+        )
+
+    state = None
     try:
-        if sandbox_backend() == "e2b":
+        with step("Set up run"):
+            backend = sandbox_backend()
+            settings = load_settings()
+            log.info("repository: %s", repo)
+            log.info("commit: %s", commit or "HEAD")
+            model = getattr(llm, "model", settings.model)
+            log.info("mode: %s, model: %s, sandbox: %s", settings.mode, model, backend)
+        if backend == "e2b":
             # Dependencies are installed in the cloud sandbox, so no Docker image is built.
-            path, short_sha = checkout(repo, commit)
+            with step("Check out repository"):
+                path, short_sha = checkout(repo, commit)
+                log.info("checked out %s at %s", short_sha, path)
             workspace = Workspace(path=path, short_sha=short_sha, image="e2b")
         else:
             workspace = prepare_workspace(repo, commit)
@@ -96,15 +118,26 @@ def run_pipeline(
             max_seconds=max_seconds,
         )
         state = agent.run(repo, workspace.short_sha, issue)
+        report = build_report(state, workspace, time.monotonic() - started)
     except WorkspaceError as exc:
-        report = ReproReport(
-            status=ReportStatus.ERROR,
-            iterations_used=0,
-            total_duration_sec=round(time.monotonic() - started, 2),
-            summary=str(exc),
+        report = error_report(str(exc))
+    except Exception as exc:  # a run always ends in a report; the traceback is logged
+        log.exception("unexpected error")
+        report = error_report(
+            f"Unexpected error: {type(exc).__name__}: {exc}\n"
+            f"The server log has the traceback (run {current_run_id()})."
         )
-        return report, None
-    return build_report(state, workspace, time.monotonic() - started), state
+    report.summary = redact(report.summary)
+    failed = report.status == ReportStatus.ERROR
+    log.log(
+        logging.ERROR if failed else logging.INFO,
+        "run finished: %s, attempts: %d, duration: %.2fs%s",
+        report.status.value,
+        report.iterations_used,
+        report.total_duration_sec,
+        f", reason: {report.summary}" if failed else "",
+    )
+    return report, state
 
 
 def main(argv: list[str] | None = None, llm: LLM | None = None) -> int:
@@ -120,19 +153,27 @@ def main(argv: list[str] | None = None, llm: LLM | None = None) -> int:
         help="time budget for the agent loop, excluding clone and image build",
     )
     args = parser.parse_args(argv)
+    setup_logging()
     try:
         load_settings()
+        sandbox_backend()
     except ValueError as exc:
         parser.error(str(exc))
-    logging.basicConfig(format="%(message)s", level=logging.WARNING)
-    logging.getLogger("src").setLevel(logging.INFO)
+    try:  # find this out now, not after a run that can take minutes
+        args.out.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        parser.error(f"--out is not a usable directory: {exc}")
 
-    print("Preparing workspace...", file=sys.stderr)
-    report, state = run_pipeline(
-        args.repo, args.commit, load_issue(args.issue), llm, args.max_seconds
-    )
-
-    write_report(args.out, report, state)
+    with recording():
+        report, state = run_pipeline(
+            args.repo, args.commit, load_issue(args.issue), llm, args.max_seconds
+        )
+        try:
+            write_report(args.out, report, state)
+        except OSError as exc:
+            log.error("could not write the report to %s: %s", args.out, exc)
+            print(report.model_dump_json(indent=2))  # so that the result is not lost
+            return EXIT_CODES[ReportStatus.ERROR]
     print(f"{report.status.value}: {report.summary}")
     print(f"Report: {args.out / 'report.md'}")
     return EXIT_CODES[report.status]

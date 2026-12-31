@@ -88,7 +88,8 @@ Open <http://localhost:8000> for the playground. It reads the same `.env` as the
 | --- | --- |
 | `GET /` | Web workbench with four pages: Playground, Run History (kept in your browser), API & Webhooks (cURL, Python and GitHub Actions snippets) and Architecture |
 | `GET /api/config` | Returns `mode`, `model`, `sandbox_backend` and `auth_required`. No token needed and no secrets |
-| `POST /api/reproduce` | Takes `{"repo_url", "commit", "issue"}`, returns the report as JSON, plus the last test run's `stdout` and `stderr` |
+| `POST /api/reproduce` | Takes `{"repo_url", "commit", "issue"}`, returns the report as JSON, plus `run_id`, `steps` and the last test run's `stdout` and `stderr` |
+| `POST /api/reproduce/stream` | Same request and token. Returns JSON lines while the run goes on: `step`, `log` and `ping` events, then `result` or `error`. The playground uses this |
 | `GET /health` | Returns `{"status": "ok"}` |
 
 ```bash
@@ -99,6 +100,18 @@ curl http://localhost:8000/api/reproduce \
 ```
 
 `repo_url` must start with `https://`, and `issue` is always treated as text, never as a file path.
+
+#### Run steps and logs
+The playground lists each step of a run as it happens (set up, check out, plan, explore, write, run, verify), like a CI job. Click a step to read its log. `!` marks a step that did not succeed but did not stop the run, such as a rejected test.
+
+The CLI and the web server write the same events to stderr with a time, level and run ID:
+
+```text
+2026-01-01 12:00:00,000 INFO [3f9a1c2e] src.runlog: step started: Check out repository
+2026-01-01 12:00:02,100 INFO [3f9a1c2e] src.runlog: step success: Check out repository (2.10s)
+```
+
+A failed run is logged at `ERROR`, and an unexpected exception includes its traceback. Keys, tokens and credentials in URLs are masked, but logs and step output still contain the issue's repository URL, generated tests and test output.
 
 **Before you expose it**
 - **Set `APP_ACCESS_TOKEN` on any public deployment** (`ACCESS_TOKEN` also works if it is unset). `POST /api/reproduce` then requires it in the `X-Access-Token` header, and the page has a field for it. Without it, anyone who can reach the service can spend your LLM and E2B credits. `/health` and the page itself stay open. Generate a long ASCII token with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. For local use, pass `--host 127.0.0.1`.

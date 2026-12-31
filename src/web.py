@@ -7,15 +7,19 @@ import hmac
 import json
 
 from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
 from src.config import load_settings
+from src.runlog import setup_logging
 from src.sandbox.factory import sandbox_backend
 from src.schemas import MAX_ITERATIONS
-from src.service import Busy, ReproduceRequest, RunResponse, run_request
+from src.service import Busy, ReproduceRequest, RunResponse, run_request, stream_request
 
-load_settings()  # an unknown MODE should stop the server at startup, not on the first request
+setup_logging()
+# A bad MODE or SANDBOX_BACKEND should stop the server at startup, not every request.
+load_settings()
+sandbox_backend()
 
 app = FastAPI(title="Bug Reproducer")
 
@@ -64,6 +68,17 @@ def reproduce(request: ReproduceRequest) -> RunResponse:
         return run_request(request)
     except Busy as exc:
         raise HTTPException(429, str(exc)) from exc
+
+
+@app.post("/api/reproduce/stream", dependencies=[Depends(require_token)])
+def reproduce_stream(request: ReproduceRequest) -> StreamingResponse:
+    """The same run as JSON lines: "step", "log" and "ping" events, then "result" or "error"."""
+    try:
+        lines = stream_request(request)
+    except Busy as exc:
+        raise HTTPException(429, str(exc)) from exc
+    headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
+    return StreamingResponse(lines, media_type="application/x-ndjson", headers=headers)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -241,13 +256,25 @@ _TEMPLATE = r"""<!DOCTYPE html>
   dt { margin-top: .7rem; color: var(--muted); font-size: .75rem; }
   dd { margin: .2rem 0 0; }
   .timer { font: 600 2rem/1.2 var(--mono); }
-  ol.steps { margin: .75rem 0 0; padding: 0; list-style: none; }
-  ol.steps li { padding: .3rem 0; color: var(--muted); }
-  ol.steps li::before { content: "\25CB"; display: inline-block; width: 1.5rem; }
-  ol.steps li.active { color: var(--text); font-weight: 600; }
-  ol.steps li.active::before { content: "\25CF"; color: var(--accent);
-                               animation: pulse 1s infinite alternate; }
-  ol.steps li.done::before { content: "\2713"; color: var(--emerald); }
+  .steps { margin: .75rem 0; }
+  .steps:empty { display: none; }
+  .step { border: 1px solid var(--line); border-radius: 8px; background: var(--field); }
+  .step + .step { margin-top: .35rem; }
+  .step summary { display: flex; gap: .6rem; align-items: center; padding: .45rem .7rem;
+                  cursor: pointer; list-style: none; }
+  .step summary::-webkit-details-marker { display: none; }
+  .step summary::before { content: "\25B8"; color: var(--muted); }
+  .step[open] summary::before { content: "\25BE"; }
+  .step-icon { width: 1.1rem; text-align: center; font-weight: 700; }
+  .step-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .step-time { color: var(--muted); font: .75rem var(--mono); }
+  .step.success .step-icon { color: var(--emerald); }
+  .step.warning .step-icon { color: var(--amber); }
+  .step.failure .step-icon { color: var(--rose); }
+  .step.running .step-icon { color: var(--amber); animation: pulse 1s infinite alternate; }
+  .step pre:empty { display: none; }
+  .step pre { margin: 0; max-height: 18rem; border: 0; border-top: 1px solid var(--line);
+              border-radius: 0 0 8px 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
   @keyframes pulse { to { opacity: .25; } }
   .tabs { display: flex; flex-wrap: wrap; gap: .25rem; border-bottom: 1px solid var(--line); }
   .tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0;
@@ -297,7 +324,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .cards p { margin: 0; color: var(--muted); }
 
   @media (prefers-reduced-motion: reduce) {
-    .drawer, ol.steps li.active::before { transition: none; animation: none; }
+    .drawer, .step.running .step-icon { transition: none; animation: none; }
   }
   @media (max-width: 1240px) {
     .workbench { grid-template-columns: minmax(0, 1fr) 240px; }
@@ -385,15 +412,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
       </p>
       <div id="progress" hidden>
         <div class="timer" id="timer" aria-live="off">0.0s</div>
-        <ol class="steps">
-          <li>1. Cloning repo &amp; preparing sandbox</li>
-          <li>2. Exploring code &amp; drafting pytest</li>
-          <li>3. Verifying traceback</li>
-        </ol>
-        <p class="note">
-          Steps are estimated from elapsed time. The API replies only when the run is finished.
-        </p>
       </div>
+      <div id="steps" class="steps" aria-live="off" aria-label="Run steps"></div>
       <p id="error" role="alert" hidden></p>
 
       <div id="result" hidden>
@@ -537,6 +557,10 @@ _TEMPLATE = r"""<!DOCTYPE html>
         <tr><td><code>POST /api/reproduce</code></td>
           <td><code>X-Access-Token</code>, if the server sets one</td>
           <td>The report below. 401 bad token, 422 bad input, 429 a run is in progress.</td></tr>
+        <tr><td><code>POST /api/reproduce/stream</code></td>
+          <td><code>X-Access-Token</code>, if the server sets one</td>
+          <td>The same run as JSON lines: each step and log line as it happens, then the
+            report</td></tr>
       </tbody>
     </table>
   </div>
@@ -566,6 +590,9 @@ _TEMPLATE = r"""<!DOCTYPE html>
         <tr><td><code>summary</code></td><td>string</td><td>Why it ended this way</td></tr>
         <tr><td><code>stdout</code>, <code>stderr</code></td><td>string or null</td>
           <td>Output of the last test run</td></tr>
+        <tr><td><code>run_id</code></td><td>string</td><td>Matches the server log lines</td></tr>
+        <tr><td><code>steps</code></td><td>list</td>
+          <td>Each step's name, status, duration and log lines</td></tr>
       </tbody>
     </table>
   </div>
@@ -637,6 +664,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
   <pre id="run-test"></pre>
   <div class="row"><h3 id="run-trace-title">Matched traceback</h3></div>
   <pre id="run-trace"></pre>
+  <div class="row"><h3>Steps</h3></div>
+  <div id="run-steps" class="steps"></div>
 </div>
 
 <script>
@@ -645,11 +674,9 @@ const WORKFLOW = __WORKFLOW__;
 const VIEWS = ["playground", "history", "api", "architecture"];
 const HISTORY_KEY = "bugReproducer.history";
 const HISTORY_LIMIT = 25;
-// Seconds after which steps 2 and 3 are shown as active. An estimate, not server state.
-const STEP_STARTS = [0, 6, 20];
+const STEP_ICONS = { running: "\u25CF", success: "\u2713", warning: "!", failure: "\u2717" };
 const $ = (id) => document.getElementById(id);
 const all = (selector) => document.querySelectorAll(selector);
-const steps = all("ol.steps li");
 let view = "playground";
 let running = false;
 let authRequired = null;
@@ -873,11 +900,69 @@ $("download").addEventListener("click", () => {
 
 // ---- running ----------------------------------------------------------------
 
-function showStep(active) {
-  steps.forEach((step, index) => {
-    step.classList.toggle("done", index < active);
-    step.classList.toggle("active", index === active);
-  });
+// Steps work like a CI job log: click one to read it. Log text is only ever textContent.
+function setStep(item, step) {
+  const [icon, name, time] = item.querySelector("summary").children;
+  item.className = "step " + step.status;
+  icon.textContent = STEP_ICONS[step.status] || "?";
+  icon.title = step.status;
+  name.textContent = step.name;
+  time.textContent = step.duration_sec === null ? "" : step.duration_sec.toFixed(1) + "s";
+  // Running and failed steps open themselves, until the reader clicks one.
+  if (!item.dataset.pinned) item.open = step.status === "running" || step.status === "failure";
+}
+
+function addStep(container, step) {
+  const item = document.createElement("details");
+  const head = document.createElement("summary");
+  for (const className of ["step-icon", "step-name", "step-time"]) {
+    const part = document.createElement("span");
+    part.className = className;
+    head.append(part);
+  }
+  head.addEventListener("click", () => { item.dataset.pinned = "true"; });
+  item.append(head, document.createElement("pre"));
+  item.querySelector("pre").textContent = (step.lines || []).map((line) => line + "\n").join("");
+  container.append(item);
+  setStep(item, step);
+}
+
+function renderSteps(container, saved) {
+  container.replaceChildren();
+  for (const step of saved || []) addStep(container, step);
+}
+
+function applyEvent(event) {
+  const container = $("steps");
+  const item = container.children[event.index];
+  if (event.type === "step") {
+    if (item) setStep(item, event.step);
+    else addStep(container, event.step);
+  } else if (event.type === "log" && item) {
+    const output = item.querySelector("pre");
+    output.append(event.line + "\n");
+    output.scrollTop = output.scrollHeight;
+  }
+}
+
+// Reads the JSON-lines reply and returns the report it ends with.
+async function readRun(response) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    buffer += decoder.decode(value, { stream: !done });
+    const lines = buffer.split("\n");
+    buffer = lines.pop();
+    for (const line of lines) {
+      const event = JSON.parse(line);
+      if (event.type === "result") return event.report;
+      if (event.type === "error") throw new Error(event.detail);
+      applyEvent(event);
+    }
+    if (done) throw new Error("The connection closed before the run finished.");
+  }
 }
 
 function errorText(status, data) {
@@ -904,30 +989,33 @@ $("form").addEventListener("submit", async (event) => {
   const request = formValues();
   const started = performance.now();
   const tick = () => {
-    const seconds = (performance.now() - started) / 1000;
-    $("timer").textContent = seconds.toFixed(1) + "s";
-    showStep(STEP_STARTS.filter((start) => seconds >= start).length - 1);
+    $("timer").textContent = ((performance.now() - started) / 1000).toFixed(1) + "s";
   };
   $("empty").hidden = true;
   $("error").hidden = true;
   $("result").hidden = true;
+  $("steps").replaceChildren();
   setRunning(true);
   tick();
   const timer = setInterval(tick, 100);
   try {
-    const response = await fetch("/api/reproduce", {
+    const response = await fetch("/api/reproduce/stream", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Access-Token": $("token").value.trim() },
       body: JSON.stringify(request),
     });
-    const data = await response.json().catch(() => null);
-    if (!response.ok || !data) {
+    if (!response.ok) {
       if (response.status === 401) $("token").focus();
-      throw new Error(errorText(response.status, data));
+      throw new Error(errorText(response.status, await response.json().catch(() => null)));
     }
+    const data = await readRun(response);
     showReport(data, request);
     saveRun(request, data);
   } catch (error) {
+    for (const item of $("steps").querySelectorAll(".running")) {
+      item.classList.replace("running", "failure");
+      item.querySelector(".step-icon").textContent = STEP_ICONS.failure;
+    }
     $("error").textContent = error.message;
     $("error").hidden = false;
   } finally {
@@ -1031,6 +1119,7 @@ function openDrawer(entry, from) {
     report.matched_traceback ? "Matched traceback" : "Last run output";
   $("run-trace").textContent = report.matched_traceback ||
     [report.stdout, report.stderr].filter(Boolean).join("\n") || "None";
+  renderSteps($("run-steps"), report.steps);
   setDrawer(true);
   $("drawer-close").focus();
 }
@@ -1054,6 +1143,7 @@ $("load-run").addEventListener("click", () => {
   if (running) return;
   fillForm(openedRun.request);
   showReport(openedRun.report, openedRun.request);
+  renderSteps($("steps"), openedRun.report.steps);
   location.hash = "playground";
 });
 

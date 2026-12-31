@@ -1,6 +1,6 @@
 """Run one reproduction test in a throwaway E2B cloud sandbox. Same contract as DockerSandbox."""
 
-import contextlib
+import logging
 import tarfile
 import tempfile
 import time
@@ -17,6 +17,8 @@ INSTALL_TIMEOUT_SEC = 180
 WORKSPACE_DIR = "/workspace"
 TEST_DIR = "/sandbox"
 ARCHIVE = "/tmp/repo.tar.gz"
+
+log = logging.getLogger(__name__)
 
 
 class E2BSandbox:
@@ -35,11 +37,14 @@ class E2BSandbox:
 
         sandbox = None
         try:
+            log.info("creating an E2B sandbox")
             sandbox = Sandbox.create(timeout=SANDBOX_LIFETIME_SEC)
+            log.info("uploading the repository")
             _upload(sandbox, repo, test_code)
             self._install(sandbox, repo)
             # Only installation needs the network; the test runs without it.
             sandbox.update_network({"allow_internet_access": False})
+            log.info("internet access off, running pytest")
             return self._run_with_conftests(sandbox, repo)
         except CommandExitException as exc:  # a setup step; test failures are caught in _pytest
             output = f"{exc.stdout}\n{exc.stderr}"[-OUTPUT_LIMIT:]
@@ -49,12 +54,15 @@ class E2BSandbox:
         finally:
             if sandbox is not None:
                 # A failed kill must not hide the result; the sandbox expires by itself.
-                with contextlib.suppress(Exception):
+                try:
                     sandbox.kill()
+                except Exception as exc:
+                    log.warning("could not stop the E2B sandbox, it will expire: %s", exc)
 
     def _install(self, sandbox, repo: Path) -> None:
         sandbox.commands.run("python -m pytest --version || pip install pytest", user="root")
         if command := install_command(repo):
+            log.info("installing dependencies")
             # Installing can outlast the initial lifetime.
             sandbox.set_timeout(INSTALL_TIMEOUT_SEC + SANDBOX_LIFETIME_SEC)
             sandbox.commands.run(

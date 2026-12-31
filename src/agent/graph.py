@@ -12,6 +12,7 @@ from pydantic import Field
 from src.agent import prompts
 from src.agent.llm import LLM, LLMError, ToolCall
 from src.evaluator.verifier import verify
+from src.runlog import mark, step
 from src.sandbox.runner import DockerSandbox
 from src.schemas import MAX_ITERATIONS, AgentState, AgentStatus
 from src.tools.repo_tools import SecurityError, read_file, search_code
@@ -23,6 +24,13 @@ EXPLORE_ROUNDS = 2
 CALLS_PER_REPLY = 3
 MATCHES_SHOWN = 12
 DEFAULT_READ_LINES = 80
+STEP_NAMES = {
+    "plan_and_search": "Plan and search",
+    "explore_code": "Explore code",
+    "write_repro": "Write test",
+    "run_sandbox": "Run test",
+    "verify_repro": "Verify result",
+}
 
 
 class GraphState(AgentState):
@@ -123,6 +131,9 @@ class ReproAgent:
             reason += f" Last rejection: {state.feedback}"
         # With no test run there is no evidence either way about the bug.
         status = AgentStatus.NOT_REPRODUCED if state.tried_tests else AgentStatus.ERROR
+        with step("Stop: out of time"):
+            mark("warning")
+            log.warning(reason)
         return {"status": status, "verification_reason": reason}
 
     def _guarded(self, name, node):
@@ -131,13 +142,26 @@ class ReproAgent:
         def run(state: GraphState) -> dict:
             if self._remaining() <= 0:
                 return self._out_of_time(state)
-            log.info("%s (attempt %d/%d)", name, state.iteration, MAX_ITERATIONS)
-            try:
-                return node(state)
-            except LLMError as exc:
-                if self._remaining() <= 1:
-                    return self._out_of_time(state)
-                return {"status": AgentStatus.ERROR, "verification_reason": f"LLM error: {exc}"}
+            title = STEP_NAMES[name]
+            # Exploring and writing belong to the attempt that is about to be made.
+            attempt = state.iteration + (name in ("explore_code", "write_repro"))
+            if name != "plan_and_search":
+                title += f" (attempt {attempt}/{MAX_ITERATIONS})"
+            failure = None
+            with step(title):
+                try:
+                    update = node(state)
+                    if update.get("status") == AgentStatus.ERROR:
+                        mark("failure")
+                        log.error(update["verification_reason"])
+                    return update
+                except LLMError as exc:
+                    mark("failure")
+                    log.error("LLM error: %s", exc)
+                    failure = exc
+            if self._remaining() <= 1:
+                return self._out_of_time(state)
+            return {"status": AgentStatus.ERROR, "verification_reason": f"LLM error: {failure}"}
 
         return run
 
@@ -158,6 +182,7 @@ class ReproAgent:
                     end = int(args.get("end_line") or start + DEFAULT_READ_LINES - 1)
                     learned |= self._read(state, str(args["file_path"]), start, end)
             except (SecurityError, ValueError, OSError, KeyError, TypeError) as exc:
+                log.warning("%s failed: %s", call.name, exc)
                 state.search_results.append(f"{call.name} failed: {exc}"[:300])
         return learned
 
@@ -172,6 +197,8 @@ class ReproAgent:
             f"{m['file']}:{m['line']}: {m['content'].strip()[:120]}"
             for m in matches[:MATCHES_SHOWN]
         ]
+        log.info("search %r: %d match(es)", query, len(matches))
+        log.debug("\n".join(lines))
         state.search_results.append(f"search {query!r}:\n" + ("\n".join(lines) or "no matches"))
         return True
 
@@ -182,6 +209,7 @@ class ReproAgent:
             return False
         state.reads_done.append(key)
         text = read_file(self.repo_path, file_path, start, end)
+        log.info("read %s, lines %d-%d", file_path, start, end)
         if len(text) > prompts.SNIPPET_CHARS:
             text = text[: prompts.SNIPPET_CHARS].rsplit("\n", 1)[0] + "\n[cut: read fewer lines]"
         earlier = state.files_read.pop(file_path, "")  # re-insert as most recent
@@ -236,6 +264,7 @@ class ReproAgent:
                 prompts.explore(state), tools=prompts.TOOLS, timeout=self._remaining()
             )
             if not self._run_tools(state, reply.tool_calls):
+                log.info("nothing new to read, moving on")
                 break  # no tool call, or only repeats
         if not state.files_read:
             self._read_first_hit(state)
@@ -243,12 +272,17 @@ class ReproAgent:
 
     def write_repro(self, state: GraphState) -> dict:
         reply = self.llm.chat(prompts.write(state), timeout=self._remaining())
-        return {"current_test_code": extract_code(reply.content), "iteration": state.iteration + 1}
+        code = extract_code(reply.content)
+        log.info("wrote a %d-line test", len(code.splitlines()))
+        log.debug(code)
+        return {"current_test_code": code, "iteration": state.iteration + 1}
 
     def run_sandbox(self, state: GraphState) -> dict:
         code = state.current_test_code or ""
         fingerprint = _fingerprint(code)
         if fingerprint in state.tried_tests:
+            mark("warning")
+            log.warning("skipped: this test was already run")
             return {"last_execution": None}
         original = self.sandbox.timeout_sec
         self.sandbox.timeout_sec = max(min(original, self._remaining()), 1)
@@ -256,6 +290,13 @@ class ReproAgent:
             result = self.sandbox.run_test(self.repo_path, code)
         finally:
             self.sandbox.timeout_sec = original
+        log.info("exit code %d after %.1fs", result.exit_code, result.duration_sec)
+        for name, output in (("stdout", result.stdout), ("stderr", result.stderr)):
+            if output:
+                log.debug("--- %s ---\n%s", name, output)
+        if result.timed_out:
+            mark("warning")
+            log.warning("the test timed out")
         update = {"last_execution": result, "tried_tests": [*state.tried_tests, fingerprint]}
         if result.exit_code == -1 and not result.timed_out:
             # Docker itself failed: retrying with a new test cannot help.
@@ -275,12 +316,14 @@ class ReproAgent:
                 timeout=self._remaining(),
             )
             if outcome.reproduced:
+                log.info("reproduced: %s", outcome.reason)
                 return {
                     "status": AgentStatus.REPRODUCED,
                     "verification_reason": outcome.reason,
                     "matched_traceback": outcome.matched_traceback,
                 }
             reason = outcome.reason
+        mark("warning")
         log.info("rejected: %s", reason)
         if state.iteration >= MAX_ITERATIONS:
             return {
