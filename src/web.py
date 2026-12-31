@@ -368,7 +368,6 @@ _TEMPLATE = r"""<!DOCTYPE html>
   <div class="view-head">
     <div class="pills">
       <h1>Playground</h1>
-      <span class="pill" id="config-mode" hidden></span>
     </div>
     <p>Turn a bug report into a verified, failing pytest.</p>
   </div>
@@ -749,8 +748,6 @@ async function loadConfig() {
     if (!response.ok) throw new Error(response.status);
     const config = await response.json();
     authRequired = config.auth_required;
-    $("config-mode").textContent = "MODE: " + config.mode;
-    $("config-mode").hidden = false;
   } catch {
     authRequired = null;  // the badge says the status is unknown
   }

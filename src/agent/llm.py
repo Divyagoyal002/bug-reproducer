@@ -10,7 +10,7 @@ import anthropic
 import openai
 from pydantic import BaseModel
 
-from src.config import CLAUDE_MODEL, OLLAMA_MODEL, OLLAMA_URL, load_settings
+from src.config import CLAUDE_MODEL, GROQ_MODEL, OLLAMA_MODEL, OLLAMA_URL, load_settings
 
 log = logging.getLogger(__name__)
 
@@ -168,7 +168,7 @@ class LLMClient:
             raise LLMError(_NOT_AN_API)
         if not response.choices:
             raise LLMError("the model endpoint returned no choices")
-        log.info("model %s replied in %.1fs", self.model, time.monotonic() - started)
+        log.info("model %s replied in %.1fs", GROQ_MODEL, time.monotonic() - started)
         return response.choices[0].message
 
     def chat(
@@ -248,7 +248,7 @@ class AnthropicClient:
             raise LLMError(f"{type(exc).__name__}: {exc}") from exc
         if not hasattr(response, "stop_reason"):
             raise LLMError(_NOT_AN_API)
-        log.info("model %s replied in %.1fs", self.model, time.monotonic() - started)
+        log.info("model %s replied in %.1fs", GROQ_MODEL, time.monotonic() - started)
         if response.stop_reason == "refusal":
             raise LLMError("the model declined the request")
         return response

@@ -8,7 +8,7 @@ from pathlib import Path
 
 from src.agent.graph import MAX_RUN_SECONDS, GraphState, ReproAgent
 from src.agent.llm import LLM, create_llm
-from src.config import load_settings
+from src.config import GROQ_MODEL, load_settings
 from src.runlog import current_run_id, recording, redact, setup_logging, step
 from src.sandbox.factory import get_sandbox, sandbox_backend
 from src.sandbox.workspace import Workspace, WorkspaceError, checkout, prepare_workspace
@@ -98,11 +98,9 @@ def run_pipeline(
     try:
         with step("Set up run"):
             backend = sandbox_backend()
-            settings = load_settings()
             log.info("repository: %s", repo)
             log.info("commit: %s", commit or "HEAD")
-            model = getattr(llm, "model", settings.model)
-            log.info("mode: %s, model: %s, sandbox: %s", settings.mode, model, backend)
+            log.info("mode: GROQ, model: %s, sandbox: %s", GROQ_MODEL, backend)
         if backend == "e2b":
             # Dependencies are installed in the cloud sandbox, so no Docker image is built.
             with step("Check out repository"):
