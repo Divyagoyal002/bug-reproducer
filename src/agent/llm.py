@@ -32,6 +32,9 @@ CLAUDE_FALLBACK_PREFIXES = (
 Schema = TypeVar("Schema", bound=BaseModel)
 
 _NOT_AN_API = "the model endpoint did not return a model reply; check the base URL"
+MAX_RATE_LIMIT_RETRIES = 5
+# A longer wait than this means a daily or hourly quota, which a run cannot sit out.
+MAX_RATE_LIMIT_WAIT_SEC = 60
 
 
 class LLMError(Exception):
@@ -90,6 +93,35 @@ def _arguments(raw: str) -> dict:
     return value if isinstance(value, dict) else {}
 
 
+def _retry_after(error, attempt: int) -> float:
+    """Seconds the server asks us to wait, or a growing delay if it does not say."""
+    try:
+        return max(float(error.response.headers["retry-after"]), 0.0)
+    except (KeyError, ValueError):
+        return 2.0 ** (attempt + 1)
+
+
+def _wait_out_rate_limits(create, timeout: float | None):
+    """Call `create(seconds_left)`, retrying a rate limit while the time budget allows.
+
+    The SDKs' own retries stay off, because they do not know the run's deadline.
+    """
+    deadline = None if timeout is None else time.monotonic() + timeout
+    attempt = 0
+    while True:
+        try:
+            return create(None if deadline is None else deadline - time.monotonic())
+        except (openai.RateLimitError, anthropic.RateLimitError) as exc:
+            wait = _retry_after(exc, attempt)
+            left = float("inf") if deadline is None else deadline - time.monotonic()
+            too_long = wait > MAX_RATE_LIMIT_WAIT_SEC or wait >= left - 1
+            if attempt == MAX_RATE_LIMIT_RETRIES or too_long:
+                raise
+            log.warning("rate limited by the model provider, retrying in %.1fs", wait)
+            time.sleep(wait)
+            attempt += 1
+
+
 class LLMClient:
     def __init__(
         self,
@@ -118,13 +150,16 @@ class LLMClient:
     def _complete(self, messages: list[dict], timeout: float | None, **extra):
         started = time.monotonic()
         try:
-            response = self._client.chat.completions.create(
-                model=self.model,
-                messages=messages,
-                temperature=TEMPERATURE,
-                max_tokens=self.max_tokens,
-                timeout=timeout,
-                **extra,
+            response = _wait_out_rate_limits(
+                lambda seconds: self._client.chat.completions.create(
+                    model=self.model,
+                    messages=messages,
+                    temperature=TEMPERATURE,
+                    max_tokens=self.max_tokens,
+                    timeout=seconds,
+                    **extra,
+                ),
+                timeout,
             )
         except openai.OpenAIError as exc:
             raise LLMError(f"{type(exc).__name__}: {exc}") from exc
@@ -193,17 +228,20 @@ class AnthropicClient:
         # No temperature: newer Claude models and API versions reject it.
         if system := "\n\n".join(m["content"] for m in messages if m["role"] == "system"):
             extra["system"] = system
-        if timeout is not None:
-            extra["timeout"] = timeout
         if self.model.startswith(CLAUDE_FALLBACK_PREFIXES):
             extra |= {"betas": ["server-side-fallback-2026-07-01"], "fallbacks": "default"}
         started = time.monotonic()
         try:
-            response = self._client.beta.messages.create(
-                model=self.model,
-                max_tokens=CLAUDE_MAX_OUTPUT_TOKENS,
-                messages=[m for m in messages if m["role"] != "system"],
-                **extra,
+            response = _wait_out_rate_limits(
+                lambda seconds: self._client.beta.messages.create(
+                    model=self.model,
+                    max_tokens=CLAUDE_MAX_OUTPUT_TOKENS,
+                    messages=[m for m in messages if m["role"] != "system"],
+                    # Passing None would switch the SDK's default timeout off.
+                    **({} if seconds is None else {"timeout": seconds}),
+                    **extra,
+                ),
+                timeout,
             )
         # The SDK raises TypeError when it finds no credentials at all.
         except (anthropic.AnthropicError, TypeError) as exc:

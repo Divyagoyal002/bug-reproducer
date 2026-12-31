@@ -271,3 +271,61 @@ def test_the_page_shows_run_steps():
     assert 'id="steps"' in page and 'id="run-steps"' in page
     assert "/api/reproduce/stream" in page
     assert "estimated from elapsed time" not in page
+
+
+def rate_limited_llm(client_type, http, refusals, retry_after):
+    """A client whose server answers 429 `refusals` times, then succeeds."""
+    seen = []
+
+    def handler(request):
+        seen.append(request)
+        if len(seen) <= refusals:
+            headers = {"retry-after": retry_after}
+            return http.Response(429, headers=headers, json={"error": {"message": "slow down"}})
+        if client_type is LLMClient:
+            message = {"role": "assistant", "content": "ok"}
+            body = {"choices": [{"index": 0, "finish_reason": "stop", "message": message}]}
+            body |= {"id": "1", "object": "chat.completion", "created": 0, "model": "m"}
+        else:
+            body = {"id": "1", "type": "message", "role": "assistant", "model": "m"}
+            body |= {"content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn"}
+            body |= {"stop_sequence": None, "usage": {"input_tokens": 1, "output_tokens": 1}}
+        return http.Response(200, json=body)
+
+    transport = http.Client(transport=http.MockTransport(handler))
+    return client_type(model="m", api_key="k", http_client=transport), seen
+
+
+CLIENTS = [(LLMClient, httpx), (AnthropicClient, httpx2)]
+HI = [{"role": "user", "content": "hi"}]
+
+
+@pytest.mark.parametrize(("client_type", "http"), CLIENTS)
+def test_a_short_rate_limit_is_waited_out(client_type, http, caplog):
+    llm, seen = rate_limited_llm(client_type, http, refusals=2, retry_after="0")
+
+    assert llm.chat(HI, timeout=30).content == "ok"
+    assert len(seen) == 3
+    assert "rate limited by the model provider" in caplog.text
+
+
+@pytest.mark.parametrize(("client_type", "http"), CLIENTS)
+@pytest.mark.parametrize(
+    ("retry_after", "timeout"),
+    [("20", 10), ("3600", None)],
+    ids=["longer-than-the-time-left", "a-daily-quota"],
+)
+def test_a_long_rate_limit_fails_at_once(client_type, http, retry_after, timeout):
+    llm, seen = rate_limited_llm(client_type, http, refusals=1, retry_after=retry_after)
+
+    with pytest.raises(LLMError, match="RateLimitError"):
+        llm.chat(HI, timeout=timeout)
+    assert len(seen) == 1
+
+
+def test_rate_limit_retries_are_limited():
+    llm, seen = rate_limited_llm(LLMClient, httpx, refusals=99, retry_after="0")
+
+    with pytest.raises(LLMError, match="RateLimitError"):
+        llm.chat(HI, timeout=30)
+    assert len(seen) == 6
