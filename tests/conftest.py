@@ -39,7 +39,19 @@ def offline_settings(monkeypatch):
     for prefix in ("LLM", "OLLAMA", "GROQ", "CLAUDE"):
         for suffix in ("BASE_URL", "API_KEY", "MODEL"):
             monkeypatch.delenv(f"{prefix}_{suffix}", raising=False)
-    for name in ("SANDBOX_BACKEND", "E2B_API_KEY", "APP_ACCESS_TOKEN", "ACCESS_TOKEN"):
+    for name in (
+        "SANDBOX_BACKEND",
+        "E2B_API_KEY",
+        "APP_ACCESS_TOKEN",
+        "ACCESS_TOKEN",
+        "GOOGLE_CLIENT_ID",
+        "GOOGLE_CLIENT_SECRET",
+        "PUBLIC_URL",
+        "RENDER_EXTERNAL_URL",
+        "DATABASE_PATH",
+        "DATABASE_URL",
+        "DAILY_RUN_LIMIT",
+    ):
         monkeypatch.delenv(name, raising=False)
     # The local mode needs no key and uses Docker, which the tests stub or skip.
     monkeypatch.setenv("MODE", "LOCAL_LLM")

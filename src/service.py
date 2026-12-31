@@ -7,6 +7,7 @@ import queue
 import threading
 from collections.abc import Callable, Iterator
 from dataclasses import asdict
+from typing import Protocol
 
 from pydantic import BaseModel, Field
 
@@ -59,14 +60,30 @@ class RunResponse(ReproReport):
     stderr: str | None = None
 
 
-def _acquire() -> None:
+class Ledger(Protocol):
+    """Keeps count and history for whoever asked for the run."""
+
+    def start(self, request: ReproduceRequest) -> None: ...  # may refuse by raising
+
+    def finish(self, response: RunResponse) -> None: ...
+
+
+def _acquire(request: ReproduceRequest, ledger: Ledger | None) -> None:
     if not _running.acquire(blocking=False):
         log.warning("refused a run: another one is in progress")
         raise Busy("Another reproduction is running. Try again when it finishes.")
+    if ledger:  # after the lock, so a refused "busy" request is not counted
+        try:
+            ledger.start(request)
+        except BaseException:
+            _running.release()
+            raise
 
 
 def _execute(
-    request: ReproduceRequest, on_event: Callable[[dict], None] | None = None
+    request: ReproduceRequest,
+    on_event: Callable[[dict], None] | None = None,
+    ledger: Ledger | None = None,
 ) -> RunResponse:
     with recording(on_event) as run:
         report, state = run_pipeline(request.repo_url, request.commit or None, request.issue)
@@ -78,28 +95,33 @@ def _execute(
     if state and (last := state.last_execution):
         response.stdout = redact(last.stdout)
         response.stderr = redact(last.stderr)
+    if ledger:
+        try:
+            ledger.finish(response)
+        except Exception:
+            log.exception("could not save the run to history")
     return response
 
 
-def run_request(request: ReproduceRequest) -> RunResponse:
-    _acquire()
+def run_request(request: ReproduceRequest, ledger: Ledger | None = None) -> RunResponse:
+    _acquire(request, ledger)
     try:
-        return _execute(request)
+        return _execute(request, ledger=ledger)
     finally:
         _running.release()
 
 
-def stream_request(request: ReproduceRequest) -> Iterator[str]:
+def stream_request(request: ReproduceRequest, ledger: Ledger | None = None) -> Iterator[str]:
     """Like run_request, but yields JSON lines while the run goes on. Raises Busy at once.
 
     The run has its own thread, so it finishes (and frees the lock) even if the caller leaves.
     """
-    _acquire()
+    _acquire(request, ledger)
     events: queue.Queue[dict | None] = queue.Queue()
 
     def work() -> None:
         try:
-            response = _execute(request, events.put)
+            response = _execute(request, events.put, ledger)
             last = {"type": "result", "report": response.model_dump(mode="json")}
         except Exception:
             log.exception("the run failed")

@@ -120,6 +120,32 @@ A failed run is logged at `ERROR`, and an unexpected exception includes its trac
 - **Requests stay open for the whole run**, which can take minutes. Raise any proxy timeout to match.
 - **Disk use grows** with checkouts in `~/.bug-reproducer/workspaces` (and `repro-repo` images with Docker).
 
+### Sign-in with Google (optional)
+Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` to require a Google account in the playground. Without them, nothing changes.
+
+**Create the credentials** in the [Google Auth Platform](https://console.cloud.google.com/auth/overview):
+1. Click **Get started**, enter the app's name and your email, and choose the **External** audience. Then, under **Audience**, click **Publish app** so that anyone can sign in.
+2. Under **Clients**, click **Create client** and choose **Web application**. Copy the secret straight away: Google shows it only once.
+3. Add each address you use as an **Authorized redirect URI**, for example `http://localhost:8000/auth/callback` and `https://your-app.onrender.com/auth/callback`. It must match the address in your browser exactly (`localhost` and `127.0.0.1` differ).
+
+Signed-out visitors see only the sign-in page. **Accounts.** The first sign-in asks whether you are an individual or a team. A team owner invites people by their Google email. **No email is sent**: the invitation appears when that address signs in, and the person chooses whether to join. Team members see each other's runs.
+
+**Limits.** Anyone with a Google account can sign up and spend your LLM and E2B quota, up to `DAILY_RUN_LIMIT` runs per user per UTC day (default 5). Every started run counts, including failed ones. There is no limit across all users. `APP_ACCESS_TOKEN` still works for scripts and webhooks, without a daily limit.
+
+**Storage.** Accounts, teams, run history (issue text, test code and logs) and daily counts go to Postgres when `DATABASE_URL` is set, and otherwise to a SQLite file, `DATABASE_PATH` (default `~/.bug-reproducer/app.db`).
+
+Use Postgres for any deployment: a host with a temporary disk, such as Render, **erases a SQLite file on every redeploy**, including the daily counts.
+
+1. Create a database, for example at [Neon](https://neon.com), and copy its connection string.
+2. Set `DATABASE_URL` to it, in `.env` locally and in your host's environment variables. It holds a password, so keep it out of git.
+3. Check it, which also creates the tables:
+
+```bash
+python -m src.store
+```
+
+The two stores are separate: nothing is copied from SQLite to Postgres.
+
 ### Deploy with Docker (e.g. Render)
 The root [`Dockerfile`](./Dockerfile) serves the web app on `$PORT` (default 7860) with `MODE=CLAUDE` and `SANDBOX_BACKEND=e2b`, so the host needs no Docker daemon for running tests.
 

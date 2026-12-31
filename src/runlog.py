@@ -18,7 +18,7 @@ from pathlib import Path
 MAX_STEP_LINES = 400
 MAX_LINE_CHARS = 500
 _FORMAT = "%(asctime)s %(levelname)s [%(run_id)s] %(name)s: %(message)s"
-_SECRET_NAME = re.compile(r"(_API_KEY|_TOKEN)$")
+_SECRET_NAME = re.compile(r"(_API_KEY|_TOKEN|_SECRET)$")
 _URL_CREDENTIALS = re.compile(r"(?<=://)[^/@\s]+@")
 
 log = logging.getLogger(__name__)

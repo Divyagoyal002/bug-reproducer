@@ -5,23 +5,47 @@ Set APP_ACCESS_TOKEN before exposing it: without it, anyone can start a run.
 
 import hmac
 import json
+import logging
+import re
+from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, HTTPException
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi.responses import (
+    HTMLResponse,
+    JSONResponse,
+    RedirectResponse,
+    Response,
+    StreamingResponse,
+)
 from pydantic import BaseModel
 
-from src.config import load_settings
+from src import auth
+from src.config import load_auth_settings, load_settings
 from src.runlog import setup_logging
 from src.sandbox.factory import sandbox_backend
 from src.schemas import MAX_ITERATIONS
 from src.service import Busy, ReproduceRequest, RunResponse, run_request, stream_request
+from src.store import DATABASE_ERRORS, LimitReached, User
 
 setup_logging()
-# A bad MODE or SANDBOX_BACKEND should stop the server at startup, not every request.
+# Bad settings should stop the server at startup, not every request.
 load_settings()
 sandbox_backend()
+load_auth_settings()
 
 app = FastAPI(title="Bug Reproducer")
+app.include_router(auth.router)
+log = logging.getLogger(__name__)
+
+
+def database_unavailable(request: Request, exc: Exception) -> JSONResponse:
+    log.error("database error on %s: %s: %s", request.url.path, type(exc).__name__, exc)
+    detail = "The database is unavailable. Try again shortly."
+    return JSONResponse({"detail": detail}, status_code=503)
+
+
+for error in DATABASE_ERRORS:
+    app.add_exception_handler(error, database_unavailable)
 
 
 class AppConfig(BaseModel):
@@ -49,41 +73,72 @@ def config() -> AppConfig:
         mode=settings.mode,
         model=settings.model,
         sandbox_backend=backend,
-        auth_required=bool(settings.access_token),
+        auth_required=bool(settings.access_token) or load_auth_settings().enabled,
     )
 
 
-def require_token(x_access_token: str = Header(default="")) -> None:
-    """No-op unless an access token is set. A dependency, so it runs before body validation."""
+def caller(request: Request, x_access_token: str = Header(default="")) -> User | None:
+    """Who may start a run: the access token (None), or a signed-in user with Google on.
+
+    With neither configured, anyone may. A dependency, so it runs before body validation.
+    """
     expected = load_settings().access_token
     # Compare bytes: compare_digest rejects non-ASCII strings. Headers arrive latin-1 decoded.
-    if expected and not hmac.compare_digest(x_access_token.encode("latin-1"), expected.encode()):
-        raise HTTPException(status_code=401, detail="Invalid or missing access token")
+    if expected and hmac.compare_digest(x_access_token.encode("latin-1"), expected.encode()):
+        return None
+    if load_auth_settings().enabled:
+        user = auth.current_user(request)
+        if user is None:
+            raise HTTPException(401, "Sign in with Google, or send a valid X-Access-Token.")
+        if user.account_type is None:
+            raise HTTPException(403, "Finish signing up first: choose individual or team.")
+        return user
+    if expected:
+        raise HTTPException(401, "Invalid or missing access token")
+    return None
+
+
+Caller = Annotated[User | None, Depends(caller)]
 
 
 # A plain `def`, so FastAPI runs it in a thread and /health stays responsive.
-@app.post("/api/reproduce", dependencies=[Depends(require_token)])
-def reproduce(request: ReproduceRequest) -> RunResponse:
+@app.post("/api/reproduce")
+def reproduce(request: ReproduceRequest, user: Caller) -> RunResponse:
     try:
-        return run_request(request)
-    except Busy as exc:
+        return run_request(request, user and auth.UserRun(user))
+    except (Busy, LimitReached) as exc:
         raise HTTPException(429, str(exc)) from exc
 
 
-@app.post("/api/reproduce/stream", dependencies=[Depends(require_token)])
-def reproduce_stream(request: ReproduceRequest) -> StreamingResponse:
+@app.post("/api/reproduce/stream")
+def reproduce_stream(request: ReproduceRequest, user: Caller) -> StreamingResponse:
     """The same run as JSON lines: "step", "log" and "ping" events, then "result" or "error"."""
     try:
-        lines = stream_request(request)
-    except Busy as exc:
+        lines = stream_request(request, user and auth.UserRun(user))
+    except (Busy, LimitReached) as exc:
         raise HTTPException(429, str(exc)) from exc
     headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     return StreamingResponse(lines, media_type="application/x-ndjson", headers=headers)
 
 
+def _signed_out(request: Request) -> bool:
+    return load_auth_settings().enabled and auth.current_user(request) is None
+
+
 @app.get("/", response_class=HTMLResponse)
-def index() -> str:
-    return PAGE
+def index(request: Request) -> Response:
+    if _signed_out(request):
+        return RedirectResponse("/login", status_code=303)
+    return HTMLResponse(PAGE)
+
+
+@app.get("/login", response_class=HTMLResponse)
+def login_page(request: Request, signin: str = "") -> Response:
+    """The only page a signed-out visitor gets when Google sign-in is on."""
+    if not _signed_out(request):
+        return RedirectResponse("/", status_code=303)
+    hidden = "" if signin == "failed" else "hidden"
+    return HTMLResponse(LOGIN_PAGE.replace("__FAILED_HIDDEN__", hidden))
 
 
 # One-click presets for the form.
@@ -323,6 +378,24 @@ _TEMPLATE = r"""<!DOCTYPE html>
   .cards .panel { margin: 0; }
   .cards p { margin: 0; color: var(--muted); }
 
+  .account { margin-top: auto; padding: .5rem; font-size: .8rem; overflow-wrap: anywhere; }
+  .account button, a.button { margin-top: .4rem; }
+  a.button { display: inline-block; padding: .45rem .8rem; border: 1px solid var(--accent);
+             border-radius: 8px; background: var(--accent); color: var(--on-accent);
+             font-weight: 600; text-decoration: none; }
+  dialog { width: min(420px, calc(100% - 2rem)); padding: 1.25rem; color: var(--text);
+           background: var(--panel); border: 1px solid var(--line-hi); border-radius: 12px; }
+  dialog::backdrop { background: #1c1b1899; }
+  .inline { display: flex; gap: .5rem; align-items: center; }
+  .inline input { flex: 1; min-width: 0; }
+  .people { margin: 0 0 .75rem; padding: 0; list-style: none; }
+  .people li { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; padding: .4rem 0;
+               border-bottom: 1px solid var(--line); }
+  .people li span:first-child { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .gate { max-width: 400px; margin: 12vh auto; padding: 2rem 1.5rem; text-align: center; }
+  .gate h1 { margin-bottom: .5rem; }
+  .gate a.button { display: block; margin: 1.25rem 0 .75rem; }
+
   @media (prefers-reduced-motion: reduce) {
     .drawer, .step.running .step-icon { transition: none; animation: none; }
   }
@@ -340,6 +413,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
             overflow-x: auto; padding: .5rem; border-right: 0;
             border-bottom: 1px solid var(--line); }
     .brand { display: none; }
+    .account { margin: 0 0 0 auto; white-space: nowrap; }
+    .account .who { display: none; }
     .rail a { flex: 1 0 auto; padding: .45rem .3rem; text-align: center; font-size: .78rem; }
     .rail a[aria-current="page"] { box-shadow: inset 0 -2px 0 var(--accent); }
     main { padding: .75rem; }
@@ -360,6 +435,11 @@ _TEMPLATE = r"""<!DOCTYPE html>
   <a href="#history" data-nav="history">Run History</a>
   <a href="#api" data-nav="api">API &amp; Webhooks</a>
   <a href="#architecture" data-nav="architecture">Architecture</a>
+  <a href="#account" data-nav="account" id="nav-account" hidden>Account &amp; Team</a>
+  <div class="account" id="account" hidden>
+    <div class="who" id="who"></div>
+    <button type="button" class="small" data-signout>Sign out</button>
+  </div>
 </nav>
 
 <main>
@@ -392,10 +472,14 @@ _TEMPLATE = r"""<!DOCTYPE html>
     </form>
 
     <aside class="panel" aria-label="Access and guardrails">
-      <label for="token">Access Token</label>
-      <input id="token" type="password" autocomplete="off" form="form" placeholder="X-Access-Token">
-      <p class="note"><span class="badge" id="auth-badge">checking auth…</span></p>
-      <p class="note">Kept in this tab only (sessionStorage).</p>
+      <div id="token-box">
+        <label for="token">Access Token</label>
+        <input id="token" type="password" autocomplete="off" form="form"
+               placeholder="X-Access-Token">
+        <p class="note"><span class="badge" id="auth-badge">checking auth…</span></p>
+        <p class="note">Kept in this tab only (sessionStorage).</p>
+      </div>
+      <p class="note" id="quota" hidden></p>
       <dl>
         <dt>Max Attempts</dt><dd><span class="pill">__MAX_ATTEMPTS__</span></dd>
         <dt>Sandbox Timeout</dt><dd><span class="pill">30s</span></dd>
@@ -467,7 +551,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
 <section class="view" data-view="history" hidden>
   <div class="view-head">
     <h1>Run History</h1>
-    <p>The last 25 playground runs, stored in this browser only. Access tokens are not saved.</p>
+    <p id="history-note">The last 25 playground runs, stored in this browser only. Access tokens
+      are not saved.</p>
   </div>
   <div class="stats">
     <div class="panel"><h3>Total Runs</h3><strong id="stat-total">0</strong></div>
@@ -484,7 +569,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
       <table>
         <thead>
           <tr><th>Timestamp</th><th>Repo + Commit</th><th>Status</th><th>Attempts</th>
-            <th>Duration</th></tr>
+            <th>Duration</th><th id="by-head" hidden>Run by</th></tr>
         </thead>
         <tbody id="history-body"></tbody>
       </table>
@@ -555,7 +640,8 @@ _TEMPLATE = r"""<!DOCTYPE html>
           <td><code>{"mode", "model", "sandbox_backend", "auth_required"}</code></td></tr>
         <tr><td><code>POST /api/reproduce</code></td>
           <td><code>X-Access-Token</code>, if the server sets one</td>
-          <td>The report below. 401 bad token, 422 bad input, 429 a run is in progress.</td></tr>
+          <td>The report below. 401 bad token, 422 bad input, 429 a run is in progress or a
+            signed-in user's daily limit is used up.</td></tr>
         <tr><td><code>POST /api/reproduce/stream</code></td>
           <td><code>X-Access-Token</code>, if the server sets one</td>
           <td>The same run as JSON lines: each step and log line as it happens, then the
@@ -644,8 +730,56 @@ _TEMPLATE = r"""<!DOCTYPE html>
   </div>
 </section>
 
+<section class="view" data-view="account" hidden>
+  <div class="view-head">
+    <h1>Account &amp; Team</h1>
+    <p id="account-summary"></p>
+  </div>
+  <p id="account-error" class="ERROR" role="alert" hidden></p>
+  <p><button type="button" class="small" data-signout>Sign out</button></p>
+  <div class="panel" id="invites-panel" hidden>
+    <h2>Invitations</h2>
+    <ul class="people" id="invites"></ul>
+  </div>
+  <div class="panel" id="create-panel" hidden>
+    <h2>Create a team</h2>
+    <form class="inline" data-create-team>
+      <input required maxlength="80" placeholder="Team name" aria-label="Team name">
+      <button>Create team</button>
+    </form>
+  </div>
+  <div class="panel" id="team-panel" hidden>
+    <h2 id="team-title"></h2>
+    <ul class="people" id="members"></ul>
+    <form class="inline" id="invite-form">
+      <input type="email" required maxlength="254" placeholder="teammate@example.com"
+             aria-label="Teammate's Google email">
+      <button>Invite</button>
+    </form>
+    <p class="note" id="invite-note">No email is sent. Ask them to sign in here with that Google
+      address, and the invitation will be waiting.</p>
+    <div class="row">
+      <button type="button" class="small danger" id="leave-team">Leave team</button>
+      <button type="button" class="small danger" id="delete-team">Delete team</button>
+    </div>
+  </div>
+</section>
+
 </main>
 </div>
+
+<dialog id="onboarding" aria-labelledby="onboarding-title">
+  <h2 id="onboarding-title">How will you use Bug Reproducer?</h2>
+  <p id="onboarding-error" class="ERROR" role="alert" hidden></p>
+  <ul class="people" id="onboarding-invites"></ul>
+  <button type="button" class="primary" id="choose-individual">Just me (individual)</button>
+  <label>Or create a team</label>
+  <form class="inline" data-create-team>
+    <input required maxlength="80" placeholder="Team name" aria-label="Team name">
+    <button>Create team</button>
+  </form>
+  <div class="row"><button type="button" class="small" data-signout>Sign out</button></div>
+</dialog>
 
 <div class="backdrop" id="backdrop" hidden></div>
 <div class="drawer" id="drawer" role="dialog" aria-modal="true"
@@ -670,7 +804,7 @@ _TEMPLATE = r"""<!DOCTYPE html>
 <script>
 const SAMPLES = __SAMPLES__;
 const WORKFLOW = __WORKFLOW__;
-const VIEWS = ["playground", "history", "api", "architecture"];
+const VIEWS = ["playground", "history", "api", "architecture", "account"];
 const HISTORY_KEY = "bugReproducer.history";
 const HISTORY_LIMIT = 25;
 const STEP_ICONS = { running: "\u25CF", success: "\u2713", warning: "!", failure: "\u2717" };
@@ -682,6 +816,7 @@ let authRequired = null;
 let lastRun = null;    // {report, request} shown in the inspector
 let openedRun = null;  // history entry shown in the drawer
 let opener = null;     // element to focus when the drawer closes
+let me = { google_auth: false, user: null };  // from /api/me
 
 // ---- navigation -------------------------------------------------------------
 
@@ -696,6 +831,7 @@ function route() {
   closeDrawer();
   if (view === "history") renderHistory();
   if (view === "api") renderSnippets();
+  if (view === "account") renderAccount();
   window.scrollTo(0, 0);
 }
 
@@ -752,6 +888,153 @@ async function loadConfig() {
     authRequired = null;  // the badge says the status is unknown
   }
   showAuth();
+}
+
+// ---- accounts and teams -----------------------------------------------------
+
+async function api(method, url, body) {
+  const response = await fetch(url, {
+    method,
+    headers: body ? { "Content-Type": "application/json" } : {},
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await response.json().catch(() => null);
+  if (!response.ok) throw new Error(errorText(response.status, data));
+  return data;
+}
+
+async function loadMe() {
+  try {
+    me = await api("GET", "/api/me");
+  } catch (error) {
+    $("error").textContent = error.message;  // keep the rest of what is on screen
+    $("error").hidden = false;
+    return;
+  }
+  showAccount();
+}
+
+function showAccount() {
+  const user = me.user;
+  if (me.google_auth && !user) return location.assign("/login");  // the session ended
+  $("account").hidden = !me.google_auth;
+  $("nav-account").hidden = !user;
+  $("who").textContent = user ? user.name + " · " + user.email : "";
+  $("token-box").hidden = me.google_auth;
+  $("quota").hidden = !user;
+  if (user) {
+    const left = Math.max(me.daily_limit - me.runs_today, 0);
+    $("quota").textContent = left + " of " + me.daily_limit + " runs left today";
+  }
+  $("history-note").textContent = !me.google_auth
+    ? "The last 25 playground runs, stored in this browser only. Access tokens are not saved."
+    : !user ? "Sign in to see your runs."
+    : me.team ? "The last 25 runs by you and your team." : "Your last 25 runs.";
+  $("clear-history").hidden = me.google_auth;
+
+  const signingUp = Boolean(user && !user.account_type);
+  if (signingUp) {
+    listInvites($("onboarding-invites"));
+    if (!$("onboarding").open) $("onboarding").showModal();
+  } else if ($("onboarding").open) {
+    $("onboarding").close();
+  }
+  if (view === "history") renderHistory();
+  if (view === "account") renderAccount();
+}
+
+// Names and emails are typed by other people: textContent only.
+function personRow(text, ...buttons) {
+  const item = document.createElement("li");
+  const label = document.createElement("span");
+  label.textContent = text;
+  item.append(label, ...buttons);
+  return item;
+}
+
+function actionButton(text, action, className = "small") {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = className;
+  button.textContent = text;
+  button.addEventListener("click", action);
+  return button;
+}
+
+async function change(method, url, body) {
+  for (const id of ["account-error", "onboarding-error"]) $(id).hidden = true;
+  try {
+    await api(method, url, body);
+  } catch (error) {
+    const box = $($("onboarding").open ? "onboarding-error" : "account-error");
+    box.textContent = error.message;
+    box.hidden = false;
+  }
+  await loadMe();
+}
+
+function listInvites(list) {
+  list.replaceChildren(...(me.invites || []).map((invite) => personRow(
+    invite.team_name + " (invited by " + invite.invited_by + ")",
+    actionButton("Join", () => change("POST", "/api/account",
+      { type: "join", team_id: invite.team_id })),
+    actionButton("Decline", () => change("POST", "/api/invites/" + invite.team_id + "/decline")),
+  )));
+}
+
+const memberUrl = (email) => "/api/team/members/" + encodeURIComponent(email);
+
+function renderAccount() {
+  const { user, team } = me;
+  $("account-summary").textContent = user
+    ? user.email + " · " + (team ? "Team " + team.name : "Individual account")
+    : "Sign in to manage your account.";
+  $("invites-panel").hidden = !(me.invites || []).length;
+  listInvites($("invites"));
+  $("create-panel").hidden = !user || Boolean(team);
+  $("team-panel").hidden = !team;
+  if (!team) return;
+  const owner = team.role === "owner";
+  $("team-title").textContent = team.name;
+  $("members").replaceChildren(...team.members.map((member) => {
+    const buttons = owner && member.role !== "owner"
+      ? [actionButton("Remove", () => change("DELETE", memberUrl(member.email)), "small danger")]
+      : [];
+    return personRow(member.email + " · " + member.role +
+      (member.status === "invited" ? " · invited" : ""), ...buttons);
+  }));
+  $("invite-form").hidden = !owner;
+  $("invite-note").hidden = !owner;
+  $("leave-team").hidden = owner;
+  $("delete-team").hidden = !owner;
+}
+
+for (const form of all("[data-create-team]")) {
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    change("POST", "/api/account", { type: "team", team_name: form.querySelector("input").value });
+  });
+}
+$("choose-individual").addEventListener("click",
+  () => change("POST", "/api/account", { type: "individual" }));
+$("onboarding").addEventListener("cancel", (event) => event.preventDefault());
+$("invite-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const form = event.target;
+  await change("POST", "/api/team/invites", { email: form.querySelector("input").value });
+  if ($("account-error").hidden) form.reset();
+});
+$("leave-team").addEventListener("click", () => {
+  if (confirm("Leave this team?")) change("DELETE", memberUrl(me.user.email));
+});
+$("delete-team").addEventListener("click", () => {
+  if (confirm("Delete this team? Members keep the runs they made.")) change("DELETE", "/api/team");
+});
+for (const button of all("[data-signout]")) {
+  button.addEventListener("click", async () => {
+    await fetch("/auth/logout", { method: "POST" });
+    location.assign("/");  // a reload clears the last user's results from the page
+  });
 }
 
 // Session convenience: the token survives reloads in this tab only.
@@ -983,6 +1266,7 @@ function setRunning(value) {
 $("form").addEventListener("submit", async (event) => {
   event.preventDefault();
   if (running) return;
+  if (me.google_auth && !me.user) return location.assign("/login");
   const request = formValues();
   const started = performance.now();
   const tick = () => {
@@ -1018,6 +1302,7 @@ $("form").addEventListener("submit", async (event) => {
   } finally {
     clearInterval(timer);
     setRunning(false);
+    if (me.google_auth) loadMe();  // the runs left today have changed
   }
 });
 
@@ -1042,6 +1327,7 @@ function loadHistory() {
 
 // Only the request body and the report are stored: never the access token.
 function saveRun(request, report) {
+  if (me.user) return;  // the server keeps a signed-in user's runs
   const entry = { time: new Date().toISOString(), request, report };
   const entries = [entry, ...loadHistory()].slice(0, HISTORY_LIMIT);
   while (entries.length) {
@@ -1061,8 +1347,10 @@ function target(request) {
   return repo + " @ " + (/^[0-9a-f]{40}$/.test(commit) ? commit.slice(0, 12) : commit);
 }
 
-function renderHistory() {
-  const entries = loadHistory();
+async function renderHistory() {
+  let entries = me.google_auth ? [] : loadHistory();
+  if (me.user) entries = await api("GET", "/api/runs").catch(() => []);
+  $("by-head").hidden = !me.team;
   const reproduced = entries.filter((e) => e.report.status === "REPRODUCED").length;
   const total = entries.reduce((sum, e) => sum + e.report.total_duration_sec, 0);
   $("stat-total").textContent = entries.length;
@@ -1093,6 +1381,7 @@ function historyRow(entry) {
   cell(badge);
   cell(String(entry.report.iterations_used));
   cell(entry.report.total_duration_sec + "s");
+  if (me.team) cell(entry.by || "", "repo");
   row.addEventListener("click", () => openDrawer(entry, open));
   return row;
 }
@@ -1211,6 +1500,7 @@ window.addEventListener("hashchange", route);
 renderSnippets();
 route();
 loadConfig();
+loadMe();
 </script>
 </body>
 </html>
@@ -1227,3 +1517,25 @@ PAGE = (
     .replace("__WORKFLOW__", _script_value(WORKFLOW_SNIPPET))
     .replace("__SAMPLES__", _script_value(SAMPLES))
 )
+
+# The sign-in page, in the same style as the app. One button signs in and signs up.
+LOGIN_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:,">
+<title>Sign in · Autonomous Bug Reproducer</title>
+__STYLE__
+</head>
+<body>
+<main class="panel gate">
+  <h1>Autonomous Bug Reproducer</h1>
+  <p class="muted">Turn a bug report into a verified, failing pytest.</p>
+  <p class="warn" role="alert" __FAILED_HIDDEN__>Google sign-in failed. Try again.</p>
+  <a class="button" href="/auth/login">Continue with Google</a>
+  <p class="note">Sign in or sign up. New accounts then choose individual or team.</p>
+</main>
+</body>
+</html>
+""".replace("__STYLE__", re.search(r"<style>.*</style>", _TEMPLATE, re.DOTALL)[0])

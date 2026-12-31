@@ -6,6 +6,7 @@ belongs to whoever LLM_BASE_URL names, so switching MODE never sends one provide
 
 import os
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
@@ -113,4 +114,46 @@ def load_settings() -> Settings:
         sandbox_backend=(_env("SANDBOX_BACKEND") or backend).lower(),
         access_token=_env("APP_ACCESS_TOKEN") or _env("ACCESS_TOKEN"),
         ignored_llm_overrides=ignored,
+    )
+
+
+DEFAULT_DAILY_RUN_LIMIT = 5
+
+
+@dataclass(frozen=True)
+class AuthSettings:
+    client_id: str
+    client_secret: str = field(repr=False)
+    public_url: str  # where users reach the app; empty means "as the request says"
+    database_url: str = field(repr=False)  # postgres://..., which holds a password
+    database_path: str  # SQLite, used when there is no database_url
+    daily_run_limit: int  # runs per signed-in user per UTC day
+
+    @property
+    def database(self) -> str:
+        return self.database_url or self.database_path
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.client_id)
+
+
+def load_auth_settings() -> AuthSettings:
+    """Google sign-in settings. Raises ValueError rather than leave a half-set-up app open."""
+    client_id, client_secret = _env("GOOGLE_CLIENT_ID"), _env("GOOGLE_CLIENT_SECRET")
+    if bool(client_id) != bool(client_secret):
+        raise ValueError("Set both GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, or neither")
+    limit = _env("DAILY_RUN_LIMIT") or str(DEFAULT_DAILY_RUN_LIMIT)
+    if not limit.isdecimal():
+        raise ValueError(f"DAILY_RUN_LIMIT must be a whole number, not {limit!r}")
+    database_url = _env("DATABASE_URL")
+    if client_id and database_url and not database_url.startswith(("postgres://", "postgresql://")):
+        raise ValueError("DATABASE_URL must start with postgres:// or postgresql://")
+    return AuthSettings(
+        client_id=client_id,
+        client_secret=client_secret,
+        public_url=(_env("PUBLIC_URL") or _env("RENDER_EXTERNAL_URL")).rstrip("/"),
+        database_url=database_url,
+        database_path=_env("DATABASE_PATH") or str(Path.home() / ".bug-reproducer" / "app.db"),
+        daily_run_limit=int(limit),
     )

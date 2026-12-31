@@ -6,3 +6,7 @@ __pycache__/
 reports/
 .env
 demo_report*/
+.neon
+node_modules/
+# Google OAuth credential downloads
+client_secret*.json
